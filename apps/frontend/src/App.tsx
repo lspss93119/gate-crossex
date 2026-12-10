@@ -10,6 +10,7 @@ import {
   type CredentialConnectionStatus,
   type FundingHistoryEntry,
   type FundingOverviewResponse,
+  type HedgeGroup,
   type KlineWatch,
   type LiveBalance,
   type LiveMarket,
@@ -524,6 +525,7 @@ function App() {
   const [marketSnapshot, setMarketSnapshot] = useState<MarketSnapshot | null>(null);
   const [tradingSnapshot, setTradingSnapshot] = useState<TradingSnapshot | null>(null);
   const [authenticatedPortfolio, setAuthenticatedPortfolio] = useState<AuthenticatedPortfolioSnapshot | null>(null);
+  const [legGuardGroups, setLegGuardGroups] = useState<HedgeGroup[]>([]);
   const [accountStream, setAccountStream] = useState<PrivateStreamStatus | null>(null);
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
   const [balances, setBalances] = useState<Record<string, LiveBalance>>({});
@@ -813,7 +815,14 @@ function App() {
       if (message.type === 'portfolio.cleared') {
         setAuthenticatedPortfolio(null);
         setBalances({});
+        setLegGuardGroups([]);
       }
+      if (message.type === 'leg-guard.update') setLegGuardGroups((current) => {
+        const exists = current.some((group) => group.id === message.payload.id);
+        return exists
+          ? current.map((group) => group.id === message.payload.id ? message.payload : group)
+          : [...current, message.payload];
+      });
       if (message.type === 'private-stream.status') setAccountStream(message.payload);
       if (message.type === 'strategy.snapshot') setStrategies(message.payload.strategies);
       if (message.type === 'strategy.update') setStrategies((current) => {
@@ -1069,11 +1078,11 @@ function App() {
     if (workspace === 'Funding Rates') return fundingDetailAsset
       ? <FundingDetailView asset={fundingDetailAsset} fundingOverview={fundingOverview} onFundingOverview={setFundingOverview} onBack={() => navigate({ workspace: 'Funding Rates', asset: null })} />
       : <FundingRatesView metric={fundingMetric} onMetricChange={setFundingMetric} marketSnapshot={marketSnapshot} onMarketFallback={refreshMarketSnapshot} onOpenAsset={openFundingDetail} onOpenStrategy={openFundingStrategy} fundingOverview={fundingOverview} onFundingOverview={setFundingOverview} fundingHistoryCache={fundingHistoryCache} onFundingHistoryEntries={mergeFundingHistory} />;
-    if (workspace === 'Portfolio') return <PortfolioView key={connection?.activeProfileId ?? 'no-active-account'} tradingSnapshot={tradingSnapshot} balances={balances} portfolio={authenticatedPortfolio} accountStream={accountStream} tradingMode={tradingMode} onOpenModeDialog={openModeDialog} onRefresh={refreshAuthenticatedPortfolio} />;
+    if (workspace === 'Portfolio') return <PortfolioView key={connection?.activeProfileId ?? 'no-active-account'} tradingSnapshot={tradingSnapshot} balances={balances} portfolio={authenticatedPortfolio} accountStream={accountStream} tradingMode={tradingMode} legGuardGroups={legGuardGroups} onOpenModeDialog={openModeDialog} onRefresh={refreshAuthenticatedPortfolio} />;
     if (workspace === 'Trading Fees') return <FeeComparisonView catalog={availableCatalog} marketSnapshot={marketSnapshot} favorites={favorites} fees={fees} feesReady={feesReady} error={feesError} onRefresh={refreshFees} />;
     return null;
 
-  }, [workspace, strategyKind, positionPrefill, selectedAsset, fundingMetric, fundingOverview, fundingHistoryCache, availableCatalog, selectAsset, marketSnapshot, tradingSnapshot, authenticatedPortfolio, accountStream, activeAccountStrategies, balances, fees, feesReady, feesError, orderBook, publicTrades, candleSeries, candleBackfilling, tradingMode, openModeDialog, watchMarket, watchQuotes, watchKlines, seedCandles, refreshTrading, refreshStrategies, refreshPositions, refreshMarketSnapshot, refreshFees, favorites, toggleFavorite, confirmOrders, fundingDetailAsset, openFundingDetail, openFundingStrategy, mergeFundingHistory, navigate, connection?.activeProfileId]);
+  }, [workspace, strategyKind, positionPrefill, selectedAsset, fundingMetric, fundingOverview, fundingHistoryCache, availableCatalog, selectAsset, marketSnapshot, tradingSnapshot, authenticatedPortfolio, accountStream, activeAccountStrategies, balances, fees, feesReady, feesError, orderBook, publicTrades, candleSeries, candleBackfilling, tradingMode, legGuardGroups, openModeDialog, watchMarket, watchQuotes, watchKlines, seedCandles, refreshTrading, refreshStrategies, refreshPositions, refreshMarketSnapshot, refreshFees, favorites, toggleFavorite, confirmOrders, fundingDetailAsset, openFundingDetail, openFundingStrategy, mergeFundingHistory, navigate, connection?.activeProfileId]);
 
   const storageLabel = connection?.storage === 'os_keychain' ? t('OS keychain') : connection?.storage === 'env_file' ? t('Local .env file') : connection?.storage ?? '—';
   const accountStatusLabel = accountStream?.state === 'live' ? t('Account live')

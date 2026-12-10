@@ -4,6 +4,10 @@ All notable changes to Gate CrossEx are documented in this file.
 
 ## [0.2.5-custom.1] - Unreleased (personal fork)
 
+### Added
+
+- Leg guard (fixes upstream issue #5): hedge groups keep the two legs of a pair linked after the strategy ends (created automatically from opening pair strategies, or bound manually on the portfolio page). The guard watches private-stream and REST positions and flags `warning` / `single_leg` when a leg is liquidated (`LIQ` / `REDUCE` / `ADL` order attributes), reduced by an order this terminal did not place, or left imbalanced beyond a threshold (default 5 %) for longer than a grace period (default 30 s). Every alert is audited, pauses the strategy that opened the group, and is pushed to the UI. Optional per-group auto-flatten (off by default, live mode only) reduces the remaining leg with reduce-only orders: maker first, then taker, re-reading positions before every attempt, waiting for each order to settle, refusing to stack on any open order for the symbol, and giving up after the configured attempts until reset by the user. Intentional terminal closes only raise a warning.
+
 ### Changed
 
 - Forked from upstream v0.2.5 for personal use. Versioning continues as `0.2.5-custom.N`; the README explains why `./run update` must not be used on a fork install and how to update with git instead.

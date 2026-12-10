@@ -477,6 +477,55 @@ export const PortfolioSnapshotResponseSchema = z.object({
 });
 export type PortfolioSnapshotResponse = z.infer<typeof PortfolioSnapshotResponseSchema>;
 
+export const HedgeGroupStatusSchema = z.enum(['normal', 'warning', 'single_leg']);
+export type HedgeGroupStatus = z.infer<typeof HedgeGroupStatusSchema>;
+
+export const HedgeGroupDirectionSchema = z.enum(['LONG', 'SHORT']);
+export type HedgeGroupDirection = z.infer<typeof HedgeGroupDirectionSchema>;
+
+export const HedgeGroupSourceSchema = z.enum(['strategy', 'manual']);
+export type HedgeGroupSource = z.infer<typeof HedgeGroupSourceSchema>;
+
+export const HedgeGroupSchema = z.object({
+  id: z.string(),
+  asset: z.string(),
+  leftSymbol: z.string(),
+  rightSymbol: z.string(),
+  leftDirection: HedgeGroupDirectionSchema,
+  rightDirection: HedgeGroupDirectionSchema,
+  leftTargetQuantity: z.string(),
+  rightTargetQuantity: z.string(),
+  createdAt: z.string(),
+  source: HedgeGroupSourceSchema,
+  sourceStrategyId: z.string().nullable(),
+  status: HedgeGroupStatusSchema,
+  autoFlattenEnabled: z.boolean(),
+  leftQuantity: z.string().optional(),
+  rightQuantity: z.string().optional(),
+  differencePct: z.string().optional(),
+  reason: z.string().nullable().optional(),
+});
+export type HedgeGroup = z.infer<typeof HedgeGroupSchema>;
+
+export const LegGuardSettingsSchema = z.object({
+  imbalancePct: z.string().regex(/^\d+(?:\.\d+)?$/, 'imbalancePct must be a non-negative decimal'),
+  graceSeconds: z.number().int().nonnegative(),
+  adlWarnRank: z.number().int().min(1).max(5),
+  makerWaitSeconds: z.number().int().nonnegative(),
+  maxAttempts: z.number().int().min(1).max(10),
+});
+export type LegGuardSettings = z.infer<typeof LegGuardSettingsSchema>;
+
+export const LegGuardResponseSchema = z.object({
+  groups: z.array(HedgeGroupSchema),
+  settings: LegGuardSettingsSchema,
+  csrfToken: z.string().min(20),
+});
+export type LegGuardResponse = z.infer<typeof LegGuardResponseSchema>;
+export const LegGuardGroupMutationResponseSchema = z.object({ group: HedgeGroupSchema, csrfToken: z.string().min(20) });
+export const LegGuardUnbindResponseSchema = z.object({ ok: z.literal(true), csrfToken: z.string().min(20) });
+export const LegGuardSettingsMutationResponseSchema = z.object({ settings: LegGuardSettingsSchema, csrfToken: z.string().min(20) });
+
 export const ReconciliationReportListSchema = z.object({
   reports: z.array(ReconciliationReportSchema),
 });
@@ -1017,6 +1066,7 @@ export const TerminalStreamMessageSchema = z.discriminatedUnion('type', [
   }) }),
   z.object({ type: z.literal('balance.update'), payload: LiveBalanceSchema }),
   z.object({ type: z.literal('mode.update'), payload: z.object({ mode: TradingModeSchema }) }),
+  z.object({ type: z.literal('leg-guard.update'), payload: HedgeGroupSchema }),
 ]);
 export type TerminalStreamMessage = z.infer<typeof TerminalStreamMessageSchema>;
 

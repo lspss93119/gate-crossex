@@ -12,6 +12,9 @@ import type {
   PrivateStreamStatus,
   TradingMode,
   TradingSnapshot,
+  HedgeGroup,
+  LegGuardSettings,
+  LegGuardResponse,
 } from './api.js';
 import { api, ApiError } from './api.js';
 import { marketSymbol } from './market-symbol.js';
@@ -34,6 +37,10 @@ import { marginRatePercent } from './portfolio-metrics.js';
 import { PositionsTable } from './positions-table.js';
 import type { PositionTableRow } from './strategy-positions.js';
 import { PositionCloseDialog, type ClosePositionTarget } from './position-close-dialog.js';
+import { LegGuardAlertBanner, LegGuardPanel, type HedgePositionPair } from './leg-guard-panel.js';
+
+// eslint-disable-next-line react-refresh/only-export-components
+export { hedgePositionPairs } from './leg-guard-panel.js';
 
 function VenueFromCode({ code }: { code: string }) {
   const exchange = exchanges.find((item) => item.id === code.toLowerCase());
@@ -61,11 +68,13 @@ interface PortfolioViewProps {
   portfolio: AuthenticatedPortfolioSnapshot | null;
   accountStream: PrivateStreamStatus | null;
   tradingMode: TradingMode | null;
+  legGuardGroups?: readonly HedgeGroup[];
+  initialLegGuard?: LegGuardResponse;
   onOpenModeDialog: () => void;
   onRefresh: () => Promise<void>;
 }
 
-type PortfolioTab = 'positions' | 'orders' | 'fills' | 'margin';
+type PortfolioTab = 'positions' | 'guard' | 'orders' | 'fills' | 'margin';
 type ActivityTab = 'transfers' | 'funding-fees' | 'account-book';
 
 function venueDisplayName(code: string): string {
@@ -91,7 +100,7 @@ const TRANSFER_ROUTE_MESSAGES: Record<CrossExTransferRouteError, string> = {
   INVALID_ISOLATED_TRANSFER_ROUTE: 'Choose a valid isolated CrossEx transfer route.',
 };
 
-export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStream, tradingMode, onOpenModeDialog, onRefresh }: PortfolioViewProps) {
+export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStream, tradingMode, legGuardGroups = [], initialLegGuard, onOpenModeDialog, onRefresh }: PortfolioViewProps) {
   const { language, t } = useLanguage();
   const [tab, setTab] = useState<PortfolioTab>('positions');
   const [tablePages, setTablePages] = useState({ openOrders: 1, tradeHistory: 1, margin: 1 });
@@ -115,6 +124,8 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
   const [instruments, setInstruments] = useState<CrossExInstrument[] | null>(null);
   const [closeTargets, setCloseTargets] = useState<ClosePositionTarget[] | null>(null);
   const [closeNotice, setCloseNotice] = useState<{ kind: 'ok' | 'error'; title: string; text: string } | null>(null);
+  const [legGuard, setLegGuard] = useState<LegGuardResponse | null>(initialLegGuard ?? null);
+  const [legGuardBindError, setLegGuardBindError] = useState<string | null>(null);
   const confirmDialogRef = useRef<HTMLElement | null>(null);
   const transferMonitorGeneration = useRef(0);
   const locale = language === 'zh' ? 'zh-CN' : 'en-GB';
@@ -351,7 +362,67 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
         setTransferCoinError(false);
       })
       .catch(() => setTransferCoinError(true));
+    void api.legGuard().then(setLegGuard).catch(() => undefined);
   }, [loadActivity, loadTransferBalances]);
+
+  useEffect(() => {
+    // Live pushes update existing groups and add groups created by strategies.
+    if (legGuardGroups.length === 0) return;
+    setLegGuard((current) => {
+      if (!current) return current;
+      const incoming = new Map(legGuardGroups.map((group) => [group.id, group]));
+      const merged = current.groups.map((group) => incoming.get(group.id) ?? group);
+      const added = legGuardGroups.filter((group) => !current.groups.some((existing) => existing.id === group.id));
+      return { ...current, groups: [...merged, ...added] };
+    });
+  }, [legGuardGroups]);
+
+  const refreshLegGuard = useCallback(async () => {
+    try { setLegGuard(await api.legGuard()); } catch { /* position data remains usable without groups */ }
+  }, []);
+
+  const setAutoFlatten = useCallback(async (group: HedgeGroup, enabled: boolean) => {
+    if (!legGuard) return;
+    try {
+      const response = await api.setLegGuardAutoFlatten(group.id, enabled, legGuard.csrfToken);
+      setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, groups: current.groups.map((item) => item.id === group.id ? response.group : item) } : current);
+    } catch { await refreshLegGuard(); }
+  }, [legGuard, refreshLegGuard]);
+
+  const unbindHedgeGroup = useCallback(async (group: HedgeGroup) => {
+    if (!legGuard) return;
+    try {
+      const response = await api.unbindLegGuardGroup(group.id, legGuard.csrfToken);
+      setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, groups: current.groups.filter((item) => item.id !== group.id) } : current);
+    } catch { await refreshLegGuard(); }
+  }, [legGuard, refreshLegGuard]);
+
+  const bindPositionPair = useCallback(async (pair: HedgePositionPair) => {
+    if (!legGuard) return;
+    setLegGuardBindError(null);
+    try {
+      const response = await api.bindLegGuardGroup({
+        csrfToken: legGuard.csrfToken, asset: pair.asset, leftSymbol: pair.short.symbol, rightSymbol: pair.long.symbol,
+        leftDirection: 'SHORT', rightDirection: 'LONG',
+        leftTargetQuantity: String(Math.abs(pair.short.quantity)), rightTargetQuantity: String(Math.abs(pair.long.quantity)),
+      });
+      setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, groups: [...current.groups, response.group] } : current);
+    } catch (error) {
+      setLegGuardBindError(error instanceof ApiError ? error.code : 'request_failed');
+      await refreshLegGuard();
+    }
+  }, [legGuard, refreshLegGuard]);
+
+  const saveLegGuardSettings = useCallback(async (settings: LegGuardSettings) => {
+    if (!legGuard) return;
+    try {
+      const response = await api.updateLegGuardSettings(settings, legGuard.csrfToken);
+      setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, settings: response.settings } : current);
+    } catch (error) {
+      await refreshLegGuard();
+      throw new Error(error instanceof ApiError ? error.code : 'request_failed', { cause: error });
+    }
+  }, [legGuard, refreshLegGuard]);
 
   useEffect(() => {
     if (!closeNotice) return;
@@ -652,11 +723,15 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
 
   const tabs: Array<{ id: PortfolioTab; label: string; count: number | null }> = [
     { id: 'positions', label: 'Positions', count: positionRows.length },
+    ...(legGuard ? [{ id: 'guard' as const, label: 'Single-leg protection', count: legGuard.groups.length }] : []),
     { id: 'orders', label: 'Open orders', count: orderRows.length },
     { id: 'fills', label: 'Trade history', count: null },
     ...(marginRows.length > 0 ? [{ id: 'margin' as const, label: 'Margin positions', count: marginRows.length }] : []),
   ];
-  const activeTab: PortfolioTab = tab === 'margin' && marginRows.length === 0 ? 'positions' : tab;
+  const activeTab: PortfolioTab = (tab === 'margin' && marginRows.length === 0) || (tab === 'guard' && !legGuard) ? 'positions' : tab;
+  const legGuardAlert = legGuard?.groups.some((group) => group.status === 'single_leg')
+    ? 'single_leg'
+    : legGuard?.groups.some((group) => group.status === 'warning') ? 'warning' : null;
   const openOrdersPage = executionPageWindow(orderRows.length, tablePages.openOrders);
   const tradeHistoryPage = executionPageWindow(fillRows.length, tablePages.tradeHistory);
   const marginPage = executionPageWindow(marginRows.length, tablePages.margin);
@@ -859,11 +934,22 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
 
     <section className="portfolio-tables terminal-panel">
       <div className="panel-tabs">
-        {tabs.map((item) => <button key={item.id} className={activeTab === item.id ? 'active' : ''} onClick={() => setTab(item.id)}>{t(item.label)}{item.count !== null ? ` (${item.count})` : ''}</button>)}
+        {tabs.map((item) => <button key={item.id} className={activeTab === item.id ? 'active' : ''} onClick={() => setTab(item.id)}>{t(item.label)}{item.count !== null ? ` (${item.count})` : ''}{item.id === 'guard' && legGuardAlert && <i className={`tab-alert-dot ${legGuardAlert}`} aria-label={t(legGuardAlert === 'single_leg' ? 'Single leg' : 'Warning')} />}</button>)}
         <span className="spacer" />
         <span className="table-source">{tableSource}</span>
       </div>
+      {activeTab === 'positions' && legGuard && <LegGuardAlertBanner groups={legGuard.groups} onOpen={() => setTab('guard')} />}
       {activeTab === 'positions' && (positionRows.length ? <PositionsTable rows={positionRows} onClose={requestPositionClose} /> : <EmptyTable label="positions" />)}
+      {activeTab === 'guard' && legGuard && <LegGuardPanel
+        legGuard={legGuard}
+        positionRows={positionRows}
+        tradingMode={tradingMode}
+        bindError={legGuardBindError}
+        onBind={bindPositionPair}
+        onSetAutoFlatten={setAutoFlatten}
+        onUnbind={unbindHedgeGroup}
+        onSaveSettings={saveLegGuardSettings}
+      />}
       {activeTab === 'orders' && (orderRows.length ? <><div className="positions-table table-wrap"><table>
         <thead><tr><th>{t('Time')}</th><th>{t('Contract')}</th><th>{t('Exchange')}</th><th>{t('Side / Type')}</th><th>{t('Price')}</th><th>{t('Amount')}</th><th>{t('Filled')}</th><th>{t('Status')}</th><th>{t('Order ID')}</th></tr></thead>
         <tbody>{orderRows.slice(openOrdersPage.start, openOrdersPage.end).map((row) => <tr key={row.id}>
