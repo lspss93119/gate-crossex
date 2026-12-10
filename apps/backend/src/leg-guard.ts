@@ -273,6 +273,7 @@ function delay(milliseconds: number): Promise<void> {
 export class LegGuardService {
   private readonly now: () => number;
   private readonly listeners = new Set<(group: HedgeGroup) => void>();
+  private readonly latestEvaluation = new Map<string, HedgeGroup>();
   private readonly mismatchSince = new Map<string, number>();
   private readonly lastAlertStatus = new Map<string, HedgeGroupStatus>();
   private readonly flattening = new Set<string>();
@@ -292,6 +293,14 @@ export class LegGuardService {
   subscribe(listener: (group: HedgeGroup) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** Groups with the latest evaluated quantities, difference and reason, for display. */
+  currentGroups(): HedgeGroup[] {
+    return this.listGroups().map((group) => {
+      const latest = this.latestEvaluation.get(group.id);
+      return latest ? { ...group, leftQuantity: latest.leftQuantity, rightQuantity: latest.rightQuantity, differencePct: latest.differencePct, reason: latest.reason } : group;
+    });
   }
 
   listGroups(): HedgeGroup[] {
@@ -570,6 +579,7 @@ export class LegGuardService {
         reason: result.reason,
       } satisfies HedgeGroup;
       evaluations.push(updated);
+      if (result.dataAvailable) this.latestEvaluation.set(group.id, updated);
       for (const listener of [...this.listeners]) listener(updated);
       if (!result.dataAvailable) continue;
       if (result.status === this.lastAlertStatus.get(group.id)) continue;

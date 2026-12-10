@@ -147,6 +147,14 @@ describe('leg guard detection', () => {
     expect(alerts).toHaveLength(1);
   });
 
+  it('returns the latest reason and difference when groups are listed for display', () => {
+    const { service } = liveService();
+    const group = bind(service);
+    service.reconcile([position(group.leftSymbol, 'LONG', '1', '100', '5'), position(group.rightSymbol, 'SHORT', '1', '100')], 'rest');
+    const [current] = service.currentGroups();
+    expect(current).toMatchObject({ status: 'warning', reason: 'ADL rank 5', differencePct: '0' });
+  });
+
   it('does not evaluate a disconnected websocket snapshot but evaluates a complete REST snapshot', () => {
     const alerts: string[] = [];
     const { service } = liveService({ onLegAlert: (event) => alerts.push(event.reason ?? '') });

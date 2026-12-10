@@ -1596,7 +1596,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.get('/api/strategies', async () => ({ strategies: tradingRuntime.listStrategies() }));
 
   app.get('/api/leg-guard', async (): Promise<LegGuardResponse> => ({
-    groups: legGuard?.listGroups() ?? [],
+    groups: legGuard?.currentGroups() ?? [],
     settings: legGuard?.settings() ?? { imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 10, maxAttempts: 3 },
     csrfToken: csrfTokens.issue(),
   }));
@@ -1968,7 +1968,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     safeSend({ type: 'mode.update', payload: { mode: tradingSession.current } });
     safeSend({ type: 'strategy.snapshot', payload: { strategies: tradingRuntime.listStrategies() } });
     safeSend({ type: 'execution.snapshot', payload: tradingRuntime.snapshot() });
-    for (const group of legGuard?.listGroups() ?? []) safeSend({ type: 'leg-guard.update', payload: group });
+    for (const group of legGuard?.currentGroups() ?? []) safeSend({ type: 'leg-guard.update', payload: group });
     socket.on('message', (raw: { toString(): string }) => {
       let parsedMessage: unknown;
       try { parsedMessage = JSON.parse(raw.toString()); } catch { return; }
