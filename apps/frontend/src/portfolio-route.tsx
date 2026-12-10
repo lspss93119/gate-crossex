@@ -12,6 +12,9 @@ import type {
   PrivateStreamStatus,
   TradingMode,
   TradingSnapshot,
+  HedgeGroup,
+  LegGuardSettings,
+  LegGuardResponse,
 } from './api.js';
 import { api, ApiError } from './api.js';
 import { marketSymbol } from './market-symbol.js';
@@ -61,6 +64,7 @@ interface PortfolioViewProps {
   portfolio: AuthenticatedPortfolioSnapshot | null;
   accountStream: PrivateStreamStatus | null;
   tradingMode: TradingMode | null;
+  legGuardGroups?: readonly HedgeGroup[];
   onOpenModeDialog: () => void;
   onRefresh: () => Promise<void>;
 }
@@ -91,7 +95,7 @@ const TRANSFER_ROUTE_MESSAGES: Record<CrossExTransferRouteError, string> = {
   INVALID_ISOLATED_TRANSFER_ROUTE: 'Choose a valid isolated CrossEx transfer route.',
 };
 
-export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStream, tradingMode, onOpenModeDialog, onRefresh }: PortfolioViewProps) {
+export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStream, tradingMode, legGuardGroups = [], onOpenModeDialog, onRefresh }: PortfolioViewProps) {
   const { language, t } = useLanguage();
   const [tab, setTab] = useState<PortfolioTab>('positions');
   const [tablePages, setTablePages] = useState({ openOrders: 1, tradeHistory: 1, margin: 1 });
@@ -115,6 +119,10 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
   const [instruments, setInstruments] = useState<CrossExInstrument[] | null>(null);
   const [closeTargets, setCloseTargets] = useState<ClosePositionTarget[] | null>(null);
   const [closeNotice, setCloseNotice] = useState<{ kind: 'ok' | 'error'; title: string; text: string } | null>(null);
+  const [legGuard, setLegGuard] = useState<LegGuardResponse | null>(null);
+  const [legGuardSettingsDraft, setLegGuardSettingsDraft] = useState<LegGuardSettings | null>(null);
+  const [selectedHedgePositionIds, setSelectedHedgePositionIds] = useState<string[]>([]);
+  const [legGuardSettingsSaving, setLegGuardSettingsSaving] = useState(false);
   const confirmDialogRef = useRef<HTMLElement | null>(null);
   const transferMonitorGeneration = useRef(0);
   const locale = language === 'zh' ? 'zh-CN' : 'en-GB';
@@ -351,7 +359,72 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
         setTransferCoinError(false);
       })
       .catch(() => setTransferCoinError(true));
+    void api.legGuard().then((response) => {
+      setLegGuard(response);
+      setLegGuardSettingsDraft(response.settings);
+    }).catch(() => undefined);
   }, [loadActivity, loadTransferBalances]);
+
+  useEffect(() => {
+    if (legGuardGroups.length === 0) return;
+    setLegGuard((current) => current
+      ? { ...current, groups: current.groups.map((group) => legGuardGroups.find((incoming) => incoming.id === group.id) ?? group) }
+      : current);
+  }, [legGuardGroups]);
+
+  const refreshLegGuard = useCallback(async () => {
+    try { setLegGuard(await api.legGuard()); } catch { /* position data remains usable without groups */ }
+  }, []);
+
+  const toggleAutoFlatten = useCallback(async (group: HedgeGroup) => {
+    if (!legGuard || (group.autoFlattenEnabled ? false : !window.confirm(t('Enable automatic flattening for this hedge group?')))) return;
+    try {
+      const response = await api.setLegGuardAutoFlatten(group.id, !group.autoFlattenEnabled, legGuard.csrfToken);
+      setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, groups: current.groups.map((item) => item.id === group.id ? response.group : item) } : current);
+    } catch { await refreshLegGuard(); }
+  }, [legGuard, refreshLegGuard, t]);
+
+  const unbindHedgeGroup = useCallback(async (group: HedgeGroup) => {
+    if (!legGuard || !window.confirm(t('Unbind this hedge group?'))) return;
+    try {
+      const response = await api.unbindLegGuardGroup(group.id, legGuard.csrfToken);
+      setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, groups: current.groups.filter((item) => item.id !== group.id) } : current);
+    } catch { await refreshLegGuard(); }
+  }, [legGuard, refreshLegGuard, t]);
+
+  const selectedHedgePositions = useMemo(() => positionRows.filter((row) => selectedHedgePositionIds.includes(row.id)), [positionRows, selectedHedgePositionIds]);
+
+  const toggleHedgePosition = useCallback((row: PositionTableRow) => {
+    setSelectedHedgePositionIds((current) => current.includes(row.id)
+      ? current.filter((id) => id !== row.id)
+      : current.length < 2 ? [...current, row.id] : current);
+  }, []);
+
+  const bindSelectedPositions = useCallback(async () => {
+    if (!legGuard || selectedHedgePositions.length !== 2) return;
+    const [left, right] = selectedHedgePositions;
+    if (!left || !right || left.asset !== right.asset || left.side === right.side) return;
+    try {
+      const response = await api.bindLegGuardGroup({
+        csrfToken: legGuard.csrfToken, asset: left.asset, leftSymbol: left.symbol, rightSymbol: right.symbol,
+        leftDirection: left.side === 'Long' ? 'LONG' : 'SHORT', rightDirection: right.side === 'Long' ? 'LONG' : 'SHORT',
+        leftTargetQuantity: String(Math.abs(left.quantity)), rightTargetQuantity: String(Math.abs(right.quantity)),
+      });
+      setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, groups: [...current.groups, response.group] } : current);
+      setSelectedHedgePositionIds([]);
+    } catch { await refreshLegGuard(); }
+  }, [legGuard, refreshLegGuard, selectedHedgePositions]);
+
+  const saveLegGuardSettings = useCallback(async () => {
+    if (!legGuard || !legGuardSettingsDraft) return;
+    setLegGuardSettingsSaving(true);
+    try {
+      const response = await api.updateLegGuardSettings(legGuardSettingsDraft, legGuard.csrfToken);
+      setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, settings: response.settings } : current);
+      setLegGuardSettingsDraft(response.settings);
+    } catch { await refreshLegGuard(); }
+    finally { setLegGuardSettingsSaving(false); }
+  }, [legGuard, legGuardSettingsDraft, refreshLegGuard]);
 
   useEffect(() => {
     if (!closeNotice) return;
@@ -863,6 +936,32 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
         <span className="spacer" />
         <span className="table-source">{tableSource}</span>
       </div>
+      {legGuard && <section className="hedge-groups-panel" aria-label={t('Hedge groups')}>
+        <div className="section-title"><div><p className="eyebrow">{t('Leg guard')}</p><h2>{t('Hedge groups')}</h2></div></div>
+        {legGuardSettingsDraft && <div className="leg-guard-settings">
+          <strong>{t('Leg guard settings')}</strong>
+          <label>{t('Imbalance %')}<input type="number" min="0" step="0.1" value={legGuardSettingsDraft.imbalancePct} onChange={(event) => setLegGuardSettingsDraft({ ...legGuardSettingsDraft, imbalancePct: event.target.value })} /></label>
+          <label>{t('Grace seconds')}<input type="number" min="0" value={legGuardSettingsDraft.graceSeconds} onChange={(event) => setLegGuardSettingsDraft({ ...legGuardSettingsDraft, graceSeconds: Number(event.target.value) })} /></label>
+          <label>{t('ADL warning rank')}<input type="number" min="1" max="5" value={legGuardSettingsDraft.adlWarnRank} onChange={(event) => setLegGuardSettingsDraft({ ...legGuardSettingsDraft, adlWarnRank: Number(event.target.value) })} /></label>
+          <label>{t('Maker wait seconds')}<input type="number" min="0" value={legGuardSettingsDraft.makerWaitSeconds} onChange={(event) => setLegGuardSettingsDraft({ ...legGuardSettingsDraft, makerWaitSeconds: Number(event.target.value) })} /></label>
+          <label>{t('Max attempts')}<input type="number" min="1" max="10" value={legGuardSettingsDraft.maxAttempts} onChange={(event) => setLegGuardSettingsDraft({ ...legGuardSettingsDraft, maxAttempts: Number(event.target.value) })} /></label>
+          <button onClick={() => void saveLegGuardSettings()} disabled={legGuardSettingsSaving}>{legGuardSettingsSaving ? t('Saving…') : t('Save guard settings')}</button>
+        </div>}
+        <div className="hedge-bind-picker">
+          <div><strong>{t('Select two opposite positions')}</strong><small>{t('Choose two same-asset positions from the list before binding.')}</small></div>
+          <div className="hedge-position-options">{positionRows.map((row) => <label key={row.id}>
+            <input type="checkbox" checked={selectedHedgePositionIds.includes(row.id)} onChange={() => toggleHedgePosition(row)} />
+            <span>{row.symbol} · {row.side} · {Math.abs(row.quantity)}</span>
+          </label>)}</div>
+          <button onClick={() => void bindSelectedPositions()} disabled={selectedHedgePositions.length !== 2 || selectedHedgePositions[0]?.asset !== selectedHedgePositions[1]?.asset || selectedHedgePositions[0]?.side === selectedHedgePositions[1]?.side}>{t('Bind selected positions')}</button>
+        </div>
+        {legGuard.groups.length === 0 ? <p className="empty-inline">{t('No hedge groups bound')}</p> : <div className="hedge-groups-list">{legGuard.groups.map((group) => <article className={`hedge-group-card ${group.status}`} key={group.id}>
+          <div><strong>{group.asset}</strong><span className={`status-tag ${group.status}`}>{t(group.status === 'single_leg' ? 'Single leg' : group.status === 'warning' ? 'Warning' : 'Normal')}</span></div>
+          <div className="hedge-group-legs"><span>{group.leftSymbol} · {group.leftQuantity ?? group.leftTargetQuantity}</span><b>↔</b><span>{group.rightSymbol} · {group.rightQuantity ?? group.rightTargetQuantity}</span></div>
+          <small>{t('Difference')} {group.differencePct ?? '0'}% · {t(group.reason ?? 'Hedge balanced')}</small>
+          <div className="hedge-group-actions"><button onClick={() => void unbindHedgeGroup(group)}>{t('Unbind')}</button><button onClick={() => void toggleAutoFlatten(group)}>{group.autoFlattenEnabled ? t('Disable auto flatten') : t('Enable auto flatten')}</button></div>
+        </article>)}</div>}
+      </section>}
       {activeTab === 'positions' && (positionRows.length ? <PositionsTable rows={positionRows} onClose={requestPositionClose} /> : <EmptyTable label="positions" />)}
       {activeTab === 'orders' && (orderRows.length ? <><div className="positions-table table-wrap"><table>
         <thead><tr><th>{t('Time')}</th><th>{t('Contract')}</th><th>{t('Exchange')}</th><th>{t('Side / Type')}</th><th>{t('Price')}</th><th>{t('Amount')}</th><th>{t('Filled')}</th><th>{t('Status')}</th><th>{t('Order ID')}</th></tr></thead>

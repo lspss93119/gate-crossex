@@ -107,7 +107,7 @@ function symbolFor(venue: string, asset: string): string {
   return `${venue}_FUTURE_${nativeAsset}_${quote}`;
 }
 
-function legsOf(config: CreateStrategyInput): { left: LegDefinition; right: LegDefinition } {
+export function legsOf(config: CreateStrategyInput): { left: LegDefinition; right: LegDefinition } {
   // Premium strategies hedge the ADR (left) with the local listing (right); other kinds trade the
   // same asset on both venues.
   const rightAsset = config.kind === 'premium' ? config.hedgeAsset ?? config.asset : config.asset;
@@ -416,6 +416,19 @@ export class StrategyEngine {
 
   listActiveStrategyIds(): string[] {
     return [...this.actors.keys()];
+  }
+
+  /** Safety pause used by the leg guard when an external reduction leaves one hedge leg exposed. */
+  async pauseStrategyForLegGuard(id: string, reason: string): Promise<void> {
+    const record = this.runtime.getStrategy(id);
+    if (record.status !== 'RUNNING') return;
+    let actor = this.actors.get(id);
+    if (!actor) actor = this.attach(record, true);
+    actor.suspended = true;
+    actor.quiesceTarget = 'PAUSED';
+    actor.quiesceReason = reason;
+    await actor.queue.catch(() => undefined);
+    await this.finishQuiesce(actor);
   }
 
   async startStrategy(

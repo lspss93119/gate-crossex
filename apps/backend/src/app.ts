@@ -18,6 +18,8 @@ import {
   BorosUpstreamStrategiesResponseSchema,
   CrossExTransferAccountSchema,
   CrossExTransferRequestSchema,
+  HedgeGroupDirectionSchema,
+  LegGuardSettingsSchema,
   canonicalizeCrossExTransfer,
   crossExTransferRouteError,
   UserPreferencesSchema,
@@ -42,6 +44,7 @@ import type {
   FundingHistorySeriesResponse,
   FundingOverviewResponse,
   HealthResponse,
+  LegGuardResponse,
   MarketCatalogAsset,
   MarketCatalogResponse,
   MarketCatalogVenue,
@@ -75,6 +78,7 @@ import { TradingSession } from './trading-session.js';
 import { TradingRuntime, TradingRuntimeError, unresolvedOrderDetails } from './trading-runtime.js';
 import { CrossExPrivateStream } from './private-stream.js';
 import { LivePortfolioStore, type LivePortfolioSnapshot } from './live-portfolio.js';
+import { LegGuardService } from './leg-guard.js';
 import { readDatabaseStatus } from './database.js';
 import { runDatabaseMaintenance } from './database-maintenance.js';
 import {
@@ -613,21 +617,38 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     privateStream.snapshot(),
   );
   let triggerPortfolioRefresh: (() => void) | null = null;
+  let refreshLegGuardPositions: () => Promise<PortfolioFuturesPosition[] | null> = async () => null;
+  let legGuard: LegGuardService | null = null;
   let previousPrivateStreamState = privateStream.snapshot().state;
   privateStream.subscribe((event) => {
     try {
       livePortfolio.ingest(event);
       tradingRuntime.ingestPrivateEvent(event);
+      const current = livePortfolio.snapshot();
+      legGuard?.ingestEvent(event, current?.snapshot.futuresPositions, {
+        source: current?.live.source ?? 'cache',
+        completeSnapshot: Boolean(current && current.dataStatus === 'fresh' && current.live.source !== 'cache' && current.live.lastReconciledAt),
+        snapshotAt: Date.parse(current?.live.lastEventAt ?? current?.snapshot.fetchedAt ?? '') || Date.now(),
+      });
     } catch (error) {
       app.log.error({ err: error, channel: event.channel }, 'failed to ingest private stream event');
     }
   });
   privateStream.subscribeStatus((status) => {
     livePortfolio.setStreamStatus(status);
+    legGuard?.setStreamStatus(status.state);
     if (status.state === 'live' && previousPrivateStreamState !== 'live') triggerPortfolioRefresh?.();
     previousPrivateStreamState = status.state;
   });
   const csrfTokens = new OneTimeCsrfTokens();
+  const consumeLegGuardCsrf = (request: { headers: Record<string, string | string[] | undefined> }, body: unknown): boolean => {
+    const bodyToken = body && typeof body === 'object' && 'csrfToken' in body
+      && typeof (body as { csrfToken?: unknown }).csrfToken === 'string'
+      ? (body as { csrfToken: string }).csrfToken : null;
+    const header = request.headers['x-gct-csrf-token'];
+    const headerToken = typeof header === 'string' ? header : null;
+    return csrfTokens.consume(bodyToken ?? headerToken ?? '');
+  };
   let feeCache: { fees: VenueFeeRatesResponse['fees']; fetchedAt: string } | null = null;
   let feeFetchInFlight: {
     generation: number;
@@ -801,6 +822,34 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     ...(options.startMarketStream ? { connectionState: () => marketHub.connectionState() } : {}),
   }, options.strategyEngineOptions);
 
+  legGuard = new LegGuardService(database, {
+    runtime: tradingRuntime,
+    tradingSession,
+    refreshPositions: () => refreshLegGuardPositions(),
+    marketData: (symbol) => {
+      const market = marketHub.market(symbol);
+      const book = marketHub.orderBook(symbol);
+      return {
+        bestBid: book?.bids[0]?.[0] ?? market?.bidPrice ?? null,
+        bestAsk: book?.asks[0]?.[0] ?? market?.askPrice ?? null,
+        markPrice: market?.lastPrice ?? null,
+      };
+    },
+    strategyRecords: () => tradingRuntime.listStrategies() as unknown as Array<Record<string, unknown>>,
+    onStrategyPause: (strategyId, reason) => strategyEngine.pauseStrategyForLegGuard(strategyId, reason),
+    onLegAlert: (event) => {
+      addAuditEvent(database, 'leg_guard_alert', {
+        groupId: event.groupId,
+        asset: event.asset,
+        status: event.status,
+        reason: event.reason,
+        differencePct: event.differencePct,
+        sourceStrategyId: event.sourceStrategyId,
+      });
+    },
+    onAudit: (event, details) => addAuditEvent(database, event, details),
+  });
+
   const quiesceForCredentialMutation = async (): Promise<void> => {
     const previous = tradingSession.current;
     if (previous === 'live') {
@@ -954,6 +1003,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           lastVerifiedAt: fetchedAt,
         });
         const reconciliation = reconcilePortfolioSnapshots(randomUUID(), fetchedAt, previous, snapshot);
+        try {
+          legGuard?.reconcile(snapshot.futuresPositions, 'rest', { completeSnapshot: true, snapshotAt: Date.parse(fetchedAt) });
+        } catch (error) {
+          // The leg guard must never block the portfolio snapshot it depends on.
+          app.log.error({ err: error }, 'leg guard reconciliation failed');
+        }
         savePortfolioSnapshot(database, snapshot);
         saveReconciliationReport(database, reconciliation);
         addAuditEvent(database, 'portfolio_read_only_snapshot_refreshed', {
@@ -982,6 +1037,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     portfolioRefreshInFlight = { generation: refreshCredentialGeneration, promise: completed };
     return completed;
   };
+  refreshLegGuardPositions = async () => (await refreshPortfolio()).snapshot.futuresPositions;
 
   triggerPortfolioRefresh = () => {
     void refreshPortfolio().catch((error) => {
@@ -1539,6 +1595,88 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
 
   app.get('/api/strategies', async () => ({ strategies: tradingRuntime.listStrategies() }));
 
+  app.get('/api/leg-guard', async (): Promise<LegGuardResponse> => ({
+    groups: legGuard?.listGroups() ?? [],
+    settings: legGuard?.settings() ?? { imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 10, maxAttempts: 3 },
+    csrfToken: csrfTokens.issue(),
+  }));
+
+  app.post('/api/leg-guard/groups', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'bind-hedge-group') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const body = z.object({
+      csrfToken: z.string().min(20).max(200), asset: z.string().regex(/^[A-Z0-9]{2,20}$/),
+      leftSymbol: z.string(), rightSymbol: z.string(),
+      leftDirection: HedgeGroupDirectionSchema, rightDirection: HedgeGroupDirectionSchema,
+      leftTargetQuantity: z.string(), rightTargetQuantity: z.string(),
+    }).safeParse(request.body);
+    if (!body.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    try {
+      const group = legGuard!.bindGroup(body.data);
+      addAuditEvent(database, 'hedge_group_bound', { groupId: group.id, source: 'manual', asset: group.asset });
+      return { group, csrfToken: csrfTokens.issue() };
+    } catch (error) {
+      return reply.code(400).send({ error: error instanceof Error ? error.message : 'hedge_group_bind_failed' });
+    }
+  });
+
+  app.delete('/api/leg-guard/groups/:id', {
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'unbind-hedge-group') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const params = z.object({ id: z.string().regex(/^HG-[A-Z0-9]+$/) }).safeParse(request.params);
+    const body = z.object({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
+    if (!params.success || !body.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    try {
+      const group = legGuard!.getGroup(params.data.id);
+      legGuard!.unbindGroup(group.id);
+      addAuditEvent(database, 'hedge_group_unbound', { groupId: group.id, asset: group.asset });
+      return { ok: true, csrfToken: csrfTokens.issue() };
+    } catch {
+      return reply.code(404).send({ error: 'hedge_group_not_found' });
+    }
+  });
+
+  app.patch('/api/leg-guard/groups/:id/auto-flatten', {
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'set-leg-guard-auto-flatten') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const params = z.object({ id: z.string().regex(/^HG-[A-Z0-9]+$/) }).safeParse(request.params);
+    const body = z.object({ csrfToken: z.string().min(20).max(200), enabled: z.boolean() }).safeParse(request.body);
+    if (!params.success || !body.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    try {
+      const group = legGuard!.setAutoFlatten(params.data.id, body.data.enabled);
+      addAuditEvent(database, 'hedge_group_auto_flatten_changed', { groupId: group.id, enabled: body.data.enabled });
+      return { group, csrfToken: csrfTokens.issue() };
+    } catch {
+      return reply.code(404).send({ error: 'hedge_group_not_found' });
+    }
+  });
+
+  app.patch('/api/leg-guard/settings', {
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'update-leg-guard-settings') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const parsed = LegGuardSettingsSchema.extend({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
+    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    const settings = {
+      imbalancePct: parsed.data.imbalancePct,
+      graceSeconds: parsed.data.graceSeconds,
+      adlWarnRank: parsed.data.adlWarnRank,
+      makerWaitSeconds: parsed.data.makerWaitSeconds,
+      maxAttempts: parsed.data.maxAttempts,
+    };
+    const saved = legGuard!.updateSettings(settings);
+    addAuditEvent(database, 'leg_guard_settings_changed', settings);
+    return { settings: saved, csrfToken: csrfTokens.issue() };
+  });
+
   app.post('/api/strategies', {
     config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
     preHandler: async (request, reply) => {
@@ -1805,6 +1943,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     const unsubscribeMarkets = marketHub.subscribe(scopedSend);
     const unsubscribeRuntime = tradingRuntime.subscribe(safeSend);
     const unsubscribePortfolio = livePortfolio.subscribe(safeSend);
+    const unsubscribeLegGuard = legGuard?.subscribe((group) => safeSend({ type: 'leg-guard.update', payload: group }));
     const unsubscribeMode = tradingSession.subscribe(safeSend);
     const statusHeartbeat = setInterval(() => {
       safeSend({ type: 'market.status', payload: {
@@ -1829,6 +1968,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     safeSend({ type: 'mode.update', payload: { mode: tradingSession.current } });
     safeSend({ type: 'strategy.snapshot', payload: { strategies: tradingRuntime.listStrategies() } });
     safeSend({ type: 'execution.snapshot', payload: tradingRuntime.snapshot() });
+    for (const group of legGuard?.listGroups() ?? []) safeSend({ type: 'leg-guard.update', payload: group });
     socket.on('message', (raw: { toString(): string }) => {
       let parsedMessage: unknown;
       try { parsedMessage = JSON.parse(raw.toString()); } catch { return; }
@@ -1895,6 +2035,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       unsubscribeMarkets();
       unsubscribeRuntime();
       unsubscribePortfolio();
+      unsubscribeLegGuard?.();
       unsubscribeMode();
     });
   });
