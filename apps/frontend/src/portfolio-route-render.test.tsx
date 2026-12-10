@@ -61,7 +61,7 @@ describe('portfolio risk rendering', () => {
     expect(html.match(/class="lit"/g)).toHaveLength(4);
   });
 
-  it('renders the leg guard explanation, empty states, and collapsed advanced settings', () => {
+  it('adds a single-leg protection tab without an alert when no group needs attention', () => {
     const legGuard: LegGuardResponse = {
       groups: [],
       settings: { imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 10, maxAttempts: 3 },
@@ -82,10 +82,7 @@ describe('portfolio risk rendering', () => {
       </LanguageContext.Provider>,
     );
 
-    expect(html).toContain('Single-leg protection');
-    expect(html).toContain('There are no hedge groups yet. Select a pair from Bindable positions below.');
-    expect(html).toContain('There are currently no bindable opposite positions.');
-    expect(html).toContain('Advanced settings (usually do not need changing)');
-    expect(html).not.toContain('details class="leg-guard-settings-details" open');
+    expect(html).toContain('Single-leg protection (0)');
+    expect(html).not.toContain('leg-guard-banner');
   });
 });
