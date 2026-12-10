@@ -2,6 +2,12 @@
 
 All notable changes to Gate CrossEx are documented in this file.
 
+## [0.2.5-custom.1] - Unreleased (personal fork)
+
+### Changed
+
+- Forked from upstream v0.2.5 for personal use. Versioning continues as `0.2.5-custom.N`; the README explains why `./run update` must not be used on a fork install and how to update with git instead.
+
 ## [0.2.5] - 2026-09-16
 
 ### Added

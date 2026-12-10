@@ -139,6 +139,23 @@ The update command stages a fresh source snapshot and private runtime, installs 
 
 A bootstrap installation has no system service to uninstall. Stop it, back up anything you want to keep, and then remove its folder manually. Deleting that folder also deletes its `.local-data` database, credentials, logs, and `.env`.
 
+### 自用修改版更新方式 | Updating this personal fork
+
+本 fork（`0.2.5-custom.*`）包含自用修改。上游的 `./run update` 会用上游 release 覆盖程序代码，**请勿在修改版安装上执行**。请设置 `GCT_SKIP_UPDATE_CHECK=1` 关闭更新提示，改用 git 更新：
+
+This fork (`0.2.5-custom.*`) carries personal modifications. Upstream `./run update` replaces the code with the upstream release, so **do not run it on a fork install**. Set `GCT_SKIP_UPDATE_CHECK=1` to silence the update prompt and update with git instead:
+
+```bash
+./run stop
+git pull --ff-only origin main
+npm ci && npm run build
+./run
+```
+
+合并上游新版本：`git fetch upstream && git merge upstream/main`，解决冲突后执行 `npm run verify`。
+
+To pick up upstream releases: `git fetch upstream && git merge upstream/main`, resolve conflicts, then run `npm run verify`.
+
 ## 安全与披露 | Security and disclosure
 
 - 后端仅限本机访问；应用前端 JavaScript 永远不会接触已保存的 API 密钥。<br>
