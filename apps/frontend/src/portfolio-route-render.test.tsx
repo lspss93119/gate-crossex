@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import type { AuthenticatedPortfolioSnapshot } from './api.js';
+import type { AuthenticatedPortfolioSnapshot, LegGuardResponse } from './api.js';
 import { LanguageContext } from './i18n.js';
 import { PortfolioView } from './portfolio-route.js';
 
@@ -59,5 +59,33 @@ describe('portfolio risk rendering', () => {
     expect(html).toContain('CrossEx ADL: 4/5');
     expect(html.match(/adl-signal danger/g)).toHaveLength(1);
     expect(html.match(/class="lit"/g)).toHaveLength(4);
+  });
+
+  it('renders the leg guard explanation, empty states, and collapsed advanced settings', () => {
+    const legGuard: LegGuardResponse = {
+      groups: [],
+      settings: { imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 10, maxAttempts: 3 },
+      csrfToken: 'csrf-token-that-is-long-enough-for-tests',
+    };
+    const html = renderToStaticMarkup(
+      <LanguageContext.Provider value={{ language: 'zh', theme: 'dark', t: (key) => key, setLanguage: vi.fn() }}>
+        <PortfolioView
+          tradingSnapshot={null}
+          balances={{}}
+          portfolio={portfolio()}
+          accountStream={null}
+          tradingMode="readonly"
+          initialLegGuard={legGuard}
+          onOpenModeDialog={vi.fn()}
+          onRefresh={vi.fn(async () => undefined)}
+        />
+      </LanguageContext.Provider>,
+    );
+
+    expect(html).toContain('Single-leg protection');
+    expect(html).toContain('There are no hedge groups yet. Select a pair from Bindable positions below.');
+    expect(html).toContain('There are currently no bindable opposite positions.');
+    expect(html).toContain('Advanced settings (usually do not need changing)');
+    expect(html).not.toContain('details class="leg-guard-settings-details" open');
   });
 });

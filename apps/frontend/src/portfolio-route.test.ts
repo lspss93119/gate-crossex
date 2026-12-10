@@ -2,6 +2,24 @@ import { describe, expect, it } from 'vitest';
 import { maximumTransferAmount } from './transfer-amount.js';
 import { transferAccountsFor, transferFeeForRoute } from './transfer-rules.js';
 import { marginRatePercent } from './portfolio-metrics.js';
+import { hedgePositionPairs } from './portfolio-route.js';
+import type { HedgeGroup } from './api.js';
+import type { PositionTableRow } from './strategy-positions.js';
+
+function position(id: string, symbol: string, asset: string, side: PositionTableRow['side']): PositionTableRow {
+  return {
+    id, positionId: id, symbol, venue: symbol.split('_')[0], asset, quote: 'USDT', side, quantity: side === 'Long' ? 50 : -50,
+    value: 100, entryPrice: 1, markPrice: 1, leverage: null, unrealizedPnl: 0, realizedPnl: null, fundingFee: null,
+  };
+}
+
+function group(leftSymbol: string, rightSymbol: string): HedgeGroup {
+  return {
+    id: 'group-1', asset: 'DASH', leftSymbol, rightSymbol, leftDirection: 'SHORT', rightDirection: 'LONG',
+    leftTargetQuantity: '50', rightTargetQuantity: '50', createdAt: '2026-01-01T00:00:00.000Z', source: 'manual',
+    sourceStrategyId: null, status: 'normal', autoFlattenEnabled: false,
+  };
+}
 
 describe('portfolio margin rates', () => {
   it('converts Gate account ratios to displayed percentages', () => {
@@ -9,6 +27,34 @@ describe('portfolio margin rates', () => {
     expect(marginRatePercent('1')).toBe(100);
     expect(marginRatePercent('')).toBeNull();
     expect(marginRatePercent('-1')).toBeNull();
+  });
+});
+
+describe('leg guard position pairing', () => {
+  it('returns every opposite-direction pair and excludes any symbol already in a group', () => {
+    const rows = [
+      position('short-1', 'KRAKEN_FUTURE_DASH_USDT', 'DASH', 'Short'),
+      position('short-2', 'BINANCE_FUTURE_DASH_USDT', 'DASH', 'Short'),
+      position('long-1', 'OKX_FUTURE_DASH_USDT', 'DASH', 'Long'),
+      position('long-2', 'BYBIT_FUTURE_DASH_USDT', 'DASH', 'Long'),
+      position('other', 'BYBIT_FUTURE_BTC_USDT', 'BTC', 'Long'),
+    ];
+
+    const pairs = hedgePositionPairs(rows, [group('KRAKEN_FUTURE_DASH_USDT', 'OKX_FUTURE_DASH_USDT')]);
+
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0]).toMatchObject({ asset: 'DASH', short: { symbol: 'BINANCE_FUTURE_DASH_USDT' }, long: { symbol: 'BYBIT_FUTURE_DASH_USDT' } });
+  });
+
+  it('returns all short by long combinations for multiple positions of one asset', () => {
+    const rows = [
+      position('short-1', 'KRAKEN_FUTURE_DASH_USDT', 'DASH', 'Short'),
+      position('short-2', 'BINANCE_FUTURE_DASH_USDT', 'DASH', 'Short'),
+      position('long-1', 'OKX_FUTURE_DASH_USDT', 'DASH', 'Long'),
+      position('long-2', 'BYBIT_FUTURE_DASH_USDT', 'DASH', 'Long'),
+    ];
+
+    expect(hedgePositionPairs(rows, [])).toHaveLength(4);
   });
 });
 
