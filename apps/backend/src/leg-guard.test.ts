@@ -182,6 +182,134 @@ describe('leg guard detection', () => {
     expect(current).toMatchObject({ status: 'warning', reason: 'ADL rank 5', differencePct: '0' });
   });
 
+  it('asks the exchange to confirm when grace ends even if no new data arrives', () => {
+    vi.useFakeTimers();
+    try {
+      let confirmations = 0;
+      const { service } = liveService({ now: () => Date.now(), onConfirmationNeeded: () => { confirmations += 1; } });
+      service.updateSettings({ imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 1 });
+      const group = bind(service);
+      service.reconcile([position(group.leftSymbol, 'LONG', '1')], 'rest');
+      expect(service.currentGroups()[0]?.status).toBe('warning');
+      expect(confirmations).toBe(0);
+      vi.advanceTimersByTime(30_600);
+      expect(confirmations).toBe(1);
+      service.reconcile([position(group.leftSymbol, 'LONG', '1')], 'rest');
+      expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: 'Single leg position missing' });
+      vi.advanceTimersByTime(15_100);
+      expect(confirmations).toBe(2); // a confirmed single leg keeps asking, so a quiet recovery is noticed
+      service.reconcile([position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')], 'rest');
+      expect(service.currentGroups()[0]?.status).toBe('normal');
+      vi.advanceTimersByTime(60_000);
+      expect(confirmations).toBe(2);
+      service.unbindGroup(group.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a REST-confirmed single leg when a later push only awaits confirmation, alerting once', () => {
+    let clock = 0;
+    const alerts: string[] = [];
+    const { service } = liveService({ now: () => clock, onLegAlert: (event) => alerts.push(event.status) });
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 1 });
+    const group = bind(service);
+    const missing = [position(group.leftSymbol, 'LONG', '1')];
+    service.reconcile(missing, 'rest'); clock = 31_000;
+    service.reconcile(missing, 'rest');
+    service.reconcile(missing, 'websocket');
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: 'Single leg position missing' });
+    expect(alerts.filter((status) => status === 'single_leg')).toHaveLength(1);
+    service.reconcile([position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')], 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('normal');
+    service.unbindGroup(group.id);
+  });
+
+  it('clears the single-leg latch once legs rebalance under an ADL warning', () => {
+    let clock = 0;
+    const alerts: string[] = [];
+    const { service } = liveService({ now: () => clock, onLegAlert: (event) => alerts.push(event.status) });
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 1 });
+    const group = bind(service);
+    service.reconcile([position(group.leftSymbol, 'LONG', '1')], 'rest'); clock = 31_000;
+    service.reconcile([position(group.leftSymbol, 'LONG', '1')], 'rest');
+    service.reconcile([position(group.leftSymbol, 'LONG', '1', '1', '5'), position(group.rightSymbol, 'SHORT', '1')], 'rest');
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'warning', reason: 'ADL rank 5' });
+    clock = 40_000;
+    service.reconcile([position(group.leftSymbol, 'LONG', '1', '1', '5')], 'websocket');
+    expect(service.currentGroups()[0]?.status).toBe('warning');
+    expect(alerts.filter((status) => status === 'single_leg')).toHaveLength(1);
+    service.unbindGroup(group.id);
+  });
+
+  it('re-checks immediately with the new grace period after settings change', () => {
+    vi.useFakeTimers();
+    try {
+      let confirmations = 0;
+      const { service } = liveService({ now: () => Date.now(), onConfirmationNeeded: () => { confirmations += 1; } });
+      service.updateSettings({ imbalancePct: '5', graceSeconds: 300, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 1 });
+      const group = bind(service);
+      service.reconcile([position(group.leftSymbol, 'LONG', '1')], 'rest');
+      service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 1 });
+      vi.advanceTimersByTime(10);
+      expect(confirmations).toBe(1);
+      service.unbindGroup(group.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a LIQ single leg when a later push shows the leg missing within grace', () => {
+    let clock = 0;
+    const alerts: string[] = [];
+    const { service } = liveService({ now: () => clock, onLegAlert: (event) => alerts.push(event.status) });
+    const group = bind(service);
+    const both = [position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')];
+    service.reconcile(both, 'rest');
+    service.ingestEvent({ channel: 'order', payload: { order_id: 'liq-1', symbol: group.rightSymbol, attribute: 'LIQ', state: 'FILLED' } }, [position(group.leftSymbol, 'LONG', '1')]);
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+    clock = 1_000;
+    service.reconcile([position(group.leftSymbol, 'LONG', '1')], 'websocket');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+    expect(alerts.filter((status) => status === 'single_leg')).toHaveLength(1);
+    service.unbindGroup(group.id);
+  });
+
+  it('only lets a balanced REST snapshot clear a LIQ single leg', () => {
+    const { service } = liveService();
+    const group = bind(service);
+    const both = [position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')];
+    service.reconcile(both, 'rest');
+    service.ingestEvent({ channel: 'order', payload: { order_id: 'liq-2', symbol: group.rightSymbol, attribute: 'LIQ', state: 'FILLED' } }, both);
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+    service.reconcile(both, 'websocket');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+    service.reconcile(both, 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('normal');
+    service.unbindGroup(group.id);
+  });
+
+  it('keeps re-checking a single leg while the stream is down', () => {
+    vi.useFakeTimers();
+    try {
+      let confirmations = 0;
+      const { service } = liveService({ now: () => Date.now(), onConfirmationNeeded: () => { confirmations += 1; } });
+      service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 1 });
+      const group = bind(service);
+      service.reconcile([position(group.leftSymbol, 'LONG', '1')], 'rest');
+      expect(service.currentGroups()[0]?.status).toBe('single_leg');
+      service.setStreamStatus('disconnected');
+      vi.advanceTimersByTime(15_100);
+      vi.advanceTimersByTime(15_100);
+      expect(confirmations).toBe(2);
+      service.unbindGroup(group.id);
+      vi.advanceTimersByTime(60_000);
+      expect(confirmations).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not evaluate a disconnected websocket snapshot but evaluates a complete REST snapshot', () => {
     const alerts: string[] = [];
     const { service } = liveService({ onLegAlert: (event) => alerts.push(event.reason ?? '') });

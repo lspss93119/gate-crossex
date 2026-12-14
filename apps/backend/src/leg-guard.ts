@@ -76,6 +76,9 @@ export const AWAITING_CONFIRMATION = 'Awaiting exchange confirmation';
 const CONFIRMATION_REQUEST_INTERVAL_MS = 10_000;
 /** If REST cannot confirm for this long after grace, escalate anyway so strategies pause and the user is alerted. */
 const CONFIRMATION_TIMEOUT_MS = 2 * 60_000;
+const GRACE_CHECK_MIN_DELAY_MS = 500;
+/** While a mismatch lasts, re-check at least this often (drives the REST-outage escalation too). */
+const GRACE_RECHECK_INTERVAL_MS = 15_000;
 export const UNCONFIRMED_SINGLE_LEG = 'Single leg not confirmed: exchange snapshot unavailable';
 
 function decimal(value: string | number | null | undefined): Decimal {
@@ -179,7 +182,7 @@ export function evaluateLegGuard(input: LegGuardEvaluationInput): LegGuardEvalua
   if (!maximum.gt(0) || differencePct.lte(threshold)) {
     const adl = Math.max(rank(input.left?.crossExAdlRank) ?? 0, rank(input.right?.crossExAdlRank) ?? 0);
     return adl >= input.adlWarnRank
-      ? output('warning', `ADL rank ${adl}`, input.mismatchSince)
+      ? output('warning', `ADL rank ${adl}`, null)
       : output('normal', null, null);
   }
 
@@ -300,6 +303,10 @@ export class LegGuardService {
   private readonly listeners = new Set<(group: HedgeGroup) => void>();
   private readonly latestEvaluation = new Map<string, HedgeGroup>();
   private lastConfirmationRequestAt = Number.NEGATIVE_INFINITY;
+  /** Confirmed single legs (REST, LIQ/ADL event, or REST timeout); a later push must not downgrade them. */
+  private readonly confirmedSingleLeg = new Map<string, LegGuardEvaluation>();
+  /** Re-check a group when its grace period ends, even if no new data arrives. */
+  private readonly graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly mismatchSince = new Map<string, number>();
   private readonly lastAlertStatus = new Map<string, HedgeGroupStatus>();
   private readonly flattening = new Set<string>();
@@ -403,9 +410,21 @@ export class LegGuardService {
     return this.getGroup(id);
   }
 
+  private groupExists(id: string): boolean {
+    try {
+      return this.database.prepare('SELECT 1 FROM hedge_groups WHERE id = ?').get(id) !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
   unbindGroup(id: string): void {
     this.database.prepare('DELETE FROM hedge_groups WHERE id = ?').run(id);
     this.mismatchSince.delete(id);
+    this.confirmedSingleLeg.delete(id);
+    const timer = this.graceTimers.get(id);
+    if (timer) clearTimeout(timer);
+    this.graceTimers.delete(id);
     this.lastAlertStatus.delete(id);
     this.flattening.delete(id);
     this.flattenGaveUp.delete(id);
@@ -439,6 +458,12 @@ export class LegGuardService {
       parsed.maxAttempts,
       new Date(this.now()).toISOString(),
     );
+    // Re-check open mismatches right away so a changed grace period applies to them.
+    for (const [groupId, timer] of [...this.graceTimers]) {
+      clearTimeout(timer);
+      this.graceTimers.delete(groupId);
+      this.startGraceTimer(groupId, 0);
+    }
     return parsed;
   }
   setStreamStatus(state: PrivateStreamState): void { this.streamState = state; }
@@ -585,12 +610,31 @@ export class LegGuardService {
   ): HedgeGroup[] {
     const evaluations: HedgeGroup[] = [];
     for (const group of this.listGroups()) {
-      const result = this.evaluateGroup(group, source, event);
+      let result = this.evaluateGroup(group, source, event);
+      if (result.dataAvailable && result.status === 'single_leg') {
+        this.confirmedSingleLeg.set(group.id, result);
+      } else if (result.dataAvailable) {
+        const confirmed = this.confirmedSingleLeg.get(group.id);
+        // Only a complete REST snapshot with balanced legs ends a confirmed single leg. A push, a timer
+        // re-check of an older snapshot, or a deliberate close in progress keeps it single.
+        const restBalanced = source === 'rest' && result.mismatchSince === null && result.reason !== 'closing_in_progress';
+        if (confirmed && restBalanced) {
+          this.confirmedSingleLeg.delete(group.id);
+        } else if (confirmed) {
+          result = {
+            ...result,
+            status: 'single_leg',
+            reason: confirmed.reason,
+            mismatchSince: confirmed.mismatchSince ?? result.mismatchSince ?? this.now(),
+          };
+        }
+      }
       if (result.mismatchSince === null) {
         this.mismatchSince.delete(group.id);
       } else {
         this.mismatchSince.set(group.id, result.mismatchSince);
       }
+      if (result.dataAvailable) this.scheduleGraceCheck(group.id, result);
       if (result.dataAvailable) {
         if (result.status === 'normal') this.flattenGaveUp.delete(group.id);
         this.database.prepare('UPDATE hedge_groups SET status = ? WHERE id = ?').run(result.status, group.id);
@@ -624,9 +668,51 @@ export class LegGuardService {
     return evaluations;
   }
 
-  private requestConfirmation(): void {
+  private scheduleGraceCheck(groupId: string, result: LegGuardEvaluation): void {
+    // Only an open mismatch needs a timed re-check. A confirmed single leg keeps being re-checked so a
+    // recovery is noticed on a quiet stream; balanced legs (including ADL warnings) never poll.
+    const openMismatch = result.mismatchSince !== null
+      && (result.status === 'single_leg' || result.reason === AWAITING_CONFIRMATION
+        || decimal(result.differencePct).gt(decimal(this.settings().imbalancePct)));
+    if (!openMismatch || result.mismatchSince === null) {
+      const timer = this.graceTimers.get(groupId);
+      if (timer) clearTimeout(timer);
+      this.graceTimers.delete(groupId);
+      return;
+    }
+    if (this.graceTimers.has(groupId)) return;
+    if (result.status === 'single_leg') {
+      this.startGraceTimer(groupId, GRACE_RECHECK_INTERVAL_MS);
+      return;
+    }
+    const graceEnd = result.mismatchSince + this.settings().graceSeconds * 1_000;
+    const untilGraceEnd = graceEnd - this.now();
+    // First check right after grace ends; once past grace, keep checking every GRACE_RECHECK_INTERVAL_MS.
+    const delay = untilGraceEnd > 0 ? untilGraceEnd + GRACE_CHECK_MIN_DELAY_MS : GRACE_RECHECK_INTERVAL_MS;
+    this.startGraceTimer(groupId, delay);
+  }
+
+  private startGraceTimer(groupId: string, delay: number): void {
+    const timer = setTimeout(() => {
+      this.graceTimers.delete(groupId);
+      try {
+        // Ask REST to confirm, then re-evaluate so a quiet stream cannot stall the grace period.
+        this.requestConfirmation(true);
+        if (this.mismatchSince.has(groupId)) this.evaluateAll('websocket');
+      } catch { /* The service or database may have been closed. */ }
+      // Keep retrying while the problem is unresolved, even if data was unavailable this time.
+      const stillOpen = this.mismatchSince.has(groupId) || this.confirmedSingleLeg.has(groupId);
+      if (stillOpen && !this.graceTimers.has(groupId) && this.groupExists(groupId)) {
+        this.startGraceTimer(groupId, GRACE_RECHECK_INTERVAL_MS);
+      }
+    }, delay);
+    timer.unref?.();
+    this.graceTimers.set(groupId, timer);
+  }
+
+  private requestConfirmation(force = false): void {
     const now = this.now();
-    if (now - this.lastConfirmationRequestAt < CONFIRMATION_REQUEST_INTERVAL_MS) return;
+    if (!force && now - this.lastConfirmationRequestAt < CONFIRMATION_REQUEST_INTERVAL_MS) return;
     this.lastConfirmationRequestAt = now;
     try { this.options.onConfirmationNeeded?.(); } catch { /* isolated */ }
   }
