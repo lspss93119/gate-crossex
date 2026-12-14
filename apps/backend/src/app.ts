@@ -620,9 +620,25 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   let refreshLegGuardPositions: () => Promise<PortfolioFuturesPosition[] | null> = async () => null;
   let legGuard: LegGuardService | null = null;
   let previousPrivateStreamState = privateStream.snapshot().state;
+  let lastPushRemovalRefreshAt = 0;
   privateStream.subscribe((event) => {
     try {
+      const positionCountBefore = livePortfolio.snapshot()?.snapshot.futuresPositions.length ?? 0;
       livePortfolio.ingest(event);
+      const positionCountAfter = livePortfolio.snapshot()?.snapshot.futuresPositions.length ?? 0;
+      if (event.channel === 'position' && positionCountAfter < positionCountBefore) {
+        // A push removed a position. Gate has been seen sending quantity 0 for open positions around
+        // funding settlement, so confirm against REST instead of trusting the removal for minutes.
+        const payload = event.payload as Record<string, unknown>;
+        app.log.warn({
+          symbol: payload.symbol, positionSide: payload.position_side, positionQty: payload.position_qty,
+          updateTime: payload.update_time,
+        }, 'private position push removed a position; confirming with REST');
+        if (Date.now() - lastPushRemovalRefreshAt > 10_000) {
+          lastPushRemovalRefreshAt = Date.now();
+          triggerPortfolioRefresh?.();
+        }
+      }
       tradingRuntime.ingestPrivateEvent(event);
       const current = livePortfolio.snapshot();
       legGuard?.ingestEvent(event, current?.snapshot.futuresPositions, {
@@ -837,6 +853,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
     strategyRecords: () => tradingRuntime.listStrategies() as unknown as Array<Record<string, unknown>>,
     onStrategyPause: (strategyId, reason) => strategyEngine.pauseStrategyForLegGuard(strategyId, reason),
+    onConfirmationNeeded: () => triggerPortfolioRefresh?.(),
     onLegAlert: (event) => {
       addAuditEvent(database, 'leg_guard_alert', {
         groupId: event.groupId,

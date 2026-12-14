@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import type Database from 'better-sqlite3';
 import { loadConfig } from './config.js';
 import { openDatabase } from './database.js';
-import { LegGuardService, evaluateLegGuard, type LegGuardOrderRuntime } from './leg-guard.js';
+import { AWAITING_CONFIRMATION, UNCONFIRMED_SINGLE_LEG, LegGuardService, evaluateLegGuard, type LegGuardOrderRuntime } from './leg-guard.js';
 import type { PortfolioFuturesPosition } from '@gate-crossex/shared-types';
 import { TradingSession } from './trading-session.js';
 
@@ -99,7 +99,7 @@ describe('leg guard detection', () => {
       group: { leftDirection: 'LONG', rightDirection: 'SHORT' },
       left: { symbol: 'L', direction: 'LONG', quantity: '1', notional: '100', crossExAdlRank: '5' },
       right: { symbol: 'R', direction: 'SHORT', quantity: '0', notional: '0', crossExAdlRank: '5' },
-      now: 31_000, mismatchSince: 0, imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, streamHealthy: true, source: 'websocket', completeSnapshot: true,
+      now: 31_000, mismatchSince: 0, imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, streamHealthy: true, source: 'rest', completeSnapshot: true,
     });
     expect(result.status).toBe('single_leg');
   });
@@ -119,9 +119,36 @@ describe('leg guard detection', () => {
     const warning = evaluateLegGuard({ ...input, now: 1_000, mismatchSince: null });
     expect(warning.status).toBe('warning');
     expect(warning.reason).toBe('Single leg within grace period');
-    const escalated = evaluateLegGuard({ ...input, now: 31_001, mismatchSince: 1_000 });
+    const pushOnly = evaluateLegGuard({ ...input, now: 31_001, mismatchSince: 1_000 });
+    expect(pushOnly).toMatchObject({ status: 'warning', reason: AWAITING_CONFIRMATION, mismatchSince: 1_000 });
+    const escalated = evaluateLegGuard({ ...input, source: 'rest', now: 31_001, mismatchSince: 1_000 });
     expect(escalated.status).toBe('single_leg');
     expect(escalated.reason).toBe('Single leg position missing');
+  });
+
+  it('never escalates a leg that only the push reported as zero, and asks REST to confirm', () => {
+    let clock = 0;
+    let confirmations = 0;
+    const { service } = liveService({ now: () => clock, onConfirmationNeeded: () => { confirmations += 1; } });
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 1 });
+    const group = bind(service);
+    const both = [position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')];
+    const pushMissing = [position(group.leftSymbol, 'LONG', '1')];
+    service.reconcile(both, 'rest');
+    service.reconcile(pushMissing, 'websocket'); clock = 31_000;
+    service.reconcile(pushMissing, 'websocket'); clock = 32_000;
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'warning', reason: AWAITING_CONFIRMATION });
+    expect(confirmations).toBe(2); // one request per 10 s while the push keeps disagreeing
+    service.reconcile(both, 'rest');
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'normal', reason: null });
+    clock = 40_000; service.reconcile(pushMissing, 'websocket');
+    clock = 40_000 + 30_000 + 120_000; service.reconcile(pushMissing, 'websocket');
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: UNCONFIRMED_SINGLE_LEG });
+    service.reconcile(both, 'rest');
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'normal' });
+    service.reconcile(pushMissing, 'websocket'); clock += 31_000;
+    service.reconcile(pushMissing, 'rest');
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: 'Single leg position missing' });
   });
 
   it('returns unavailable for a non-live, stale, or incomplete snapshot', () => {

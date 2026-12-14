@@ -67,6 +67,16 @@ export interface LegGuardEvaluationInput {
 
 const SPECIAL_ATTRIBUTES = new Set(['LIQ', 'REDUCE', 'ADL']);
 const REST_SNAPSHOT_MAX_AGE_MS = 2 * 60_000;
+/**
+ * Gate's private position push has been seen reporting a quantity of 0 around funding settlement
+ * while the position still exists. A missing or shrunken leg seen only on the push therefore stays a
+ * warning until an exchange REST snapshot confirms it. LIQ/ADL order attributes still escalate at once.
+ */
+export const AWAITING_CONFIRMATION = 'Awaiting exchange confirmation';
+const CONFIRMATION_REQUEST_INTERVAL_MS = 10_000;
+/** If REST cannot confirm for this long after grace, escalate anyway so strategies pause and the user is alerted. */
+const CONFIRMATION_TIMEOUT_MS = 2 * 60_000;
+export const UNCONFIRMED_SINGLE_LEG = 'Single leg not confirmed: exchange snapshot unavailable';
 
 function decimal(value: string | number | null | undefined): Decimal {
   try {
@@ -133,6 +143,13 @@ export function evaluateLegGuard(input: LegGuardEvaluationInput): LegGuardEvalua
     dataAvailable,
   });
 
+  // Only the push sees the leg loss: wait for REST, unless REST has been unavailable for too long.
+  const pushOnly = (started: number): LegGuardEvaluation => (
+    input.now - started >= input.graceSeconds * 1_000 + CONFIRMATION_TIMEOUT_MS
+      ? output('single_leg', UNCONFIRMED_SINGLE_LEG, started)
+      : output('warning', AWAITING_CONFIRMATION, started)
+  );
+
   if (unavailable) return output('normal', null, input.mismatchSince, false);
   if (!positionDirectionMatches(input.left, input.group.leftDirection)
     || !positionDirectionMatches(input.right, input.group.rightDirection)) {
@@ -150,6 +167,7 @@ export function evaluateLegGuard(input: LegGuardEvaluationInput): LegGuardEvalua
   if (oneLegMissing) {
     const started = input.mismatchSince ?? input.now;
     const graceElapsed = input.now - started >= input.graceSeconds * 1_000;
+    if (graceElapsed && input.source === 'websocket') return pushOnly(started);
     return graceElapsed
       ? output('single_leg', 'Single leg position missing', started)
       : output('warning', 'Single leg within grace period', started);
@@ -163,6 +181,7 @@ export function evaluateLegGuard(input: LegGuardEvaluationInput): LegGuardEvalua
 
   const started = input.mismatchSince ?? input.now;
   const graceElapsed = input.now - started >= input.graceSeconds * 1_000;
+  if (graceElapsed && input.source === 'websocket') return pushOnly(started);
   if (graceElapsed) return output('single_leg', 'Imbalance persisted beyond grace period', started);
   const adl = Math.max(rank(input.left?.crossExAdlRank) ?? 0, rank(input.right?.crossExAdlRank) ?? 0);
   return adl >= input.adlWarnRank
@@ -226,6 +245,8 @@ export interface LegGuardServiceOptions {
   onStrategyPause?: (strategyId: string, reason: string) => Promise<void>;
   onLegAlert?: (event: LegGuardAlertEvent) => unknown;
   onAudit?: (event: string, details: Record<string, unknown>) => unknown;
+  /** Ask for a fresh exchange REST snapshot to confirm a leg change seen only on the push. */
+  onConfirmationNeeded?: () => void;
 }
 
 function groupFromRow(row: GroupRow): HedgeGroup {
@@ -274,6 +295,7 @@ export class LegGuardService {
   private readonly now: () => number;
   private readonly listeners = new Set<(group: HedgeGroup) => void>();
   private readonly latestEvaluation = new Map<string, HedgeGroup>();
+  private lastConfirmationRequestAt = Number.NEGATIVE_INFINITY;
   private readonly mismatchSince = new Map<string, number>();
   private readonly lastAlertStatus = new Map<string, HedgeGroupStatus>();
   private readonly flattening = new Set<string>();
@@ -580,6 +602,7 @@ export class LegGuardService {
       } satisfies HedgeGroup;
       evaluations.push(updated);
       if (result.dataAvailable) this.latestEvaluation.set(group.id, updated);
+      if (result.dataAvailable && source === 'websocket' && result.mismatchSince !== null) this.requestConfirmation();
       for (const listener of [...this.listeners]) listener(updated);
       if (!result.dataAvailable) continue;
       if (result.status === this.lastAlertStatus.get(group.id)) continue;
@@ -595,6 +618,13 @@ export class LegGuardService {
       if (result.status === 'single_leg') this.enqueueGroupEffect(group, result);
     }
     return evaluations;
+  }
+
+  private requestConfirmation(): void {
+    const now = this.now();
+    if (now - this.lastConfirmationRequestAt < CONFIRMATION_REQUEST_INTERVAL_MS) return;
+    this.lastConfirmationRequestAt = now;
+    try { this.options.onConfirmationNeeded?.(); } catch { /* isolated */ }
   }
 
   private notifyAlert(event: LegGuardAlertEvent): void {
