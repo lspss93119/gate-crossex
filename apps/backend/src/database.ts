@@ -28,6 +28,7 @@ const CURRENT_SCHEMA_TABLES = [
   'hedge_groups',
   'hyperliquid_perp_metadata',
   'leg_guard_settings',
+  'notification_settings',
   'schema_migrations',
 ] as const;
 

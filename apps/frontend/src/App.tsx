@@ -16,6 +16,7 @@ import {
   type LiveMarket,
   type MarketCatalogAsset,
   type MarketSnapshot,
+  type NotificationResponse,
   type OrderBookSnapshot,
   type PrivateStreamStatus,
   type PublicTrade,
@@ -32,6 +33,8 @@ import { DEFAULT_FRONTEND_ROUTE, frontendPath, frontendRoute, type FrontendRoute
 import { LanguageContext, translate, useLanguage, type Language, type Theme } from './i18n.js';
 import type { FundingMetric, PairedPositionPrefill } from './route-shared.js';
 import { UnresolvedOrdersNotice } from './trading-mode-recovery.js';
+import { TelegramSettingsDialog } from './telegram-settings-dialog.js';
+import { telegramStatusKey } from './telegram-settings.js';
 import brandMark from './assets/brand-mark.svg';
 import borosMark from './assets/boros-mark.svg';
 
@@ -519,6 +522,8 @@ function App() {
   const [catalog, setCatalog] = useState<MarketCatalogAsset[] | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [telegram, setTelegram] = useState<NotificationResponse | null>(null);
+  const [telegramDialogOpen, setTelegramDialogOpen] = useState(false);
   const [notificationsSeenAt, setNotificationsSeenAt] = useState(() => window.localStorage.getItem('crossex-notifications-seen') ?? new Date(0).toISOString());
   const [favorites, setFavorites] = useState<string[]>(() => parseStoredFavorites(window.localStorage.getItem('crossex-favorites')));
   const [confirmOrders, setConfirmOrders] = useState(() => window.localStorage.getItem('crossex-confirm-orders') !== 'off');
@@ -622,6 +627,12 @@ function App() {
       if (seenAt) setNotificationsSeenAt((current) => seenAt > current ? seenAt : current);
     }).catch(() => undefined).finally(() => { preferencesReadyRef.current = true; });
   }, []);
+
+  useEffect(() => {
+    void api.notifications().then((response) => {
+      setTelegram(response);
+    }).catch(reportBackendConnectivityError);
+  }, [reportBackendConnectivityError]);
 
   const selectAsset = useCallback((asset: string) => {
     setSelectedAsset(asset);
@@ -1364,6 +1375,12 @@ function App() {
                 <i />
               </label>
             </div>
+            <p className="settings-section">{t('Telegram notifications')}</p>
+            <button className="settings-link telegram-settings-entry" onClick={() => { setSettingsOpen(false); setTelegramDialogOpen(true); }} disabled={!telegram}>
+              <strong>{t('Telegram notifications')}</strong>
+              <span className="telegram-status-pill">{telegram ? t(telegramStatusKey(telegram)) : t('Loading…')}</span>
+              <span aria-hidden="true">›</span>
+            </button>
             <p className="settings-section">{t('Display')}</p>
             <div className="settings-row">
               <strong>{t('Language')}</strong>
@@ -1426,6 +1443,11 @@ function App() {
       onRename={() => { void renameCurrentAccount(); }}
       onAdd={() => openCredentialWindow(`/secure/credentials?action=add&lang=${language}`)}
     />
+    {telegramDialogOpen && telegram && <TelegramSettingsDialog
+      notification={telegram}
+      onClose={() => setTelegramDialogOpen(false)}
+      onChanged={setTelegram}
+    />}
     {tradingMode !== null && (tradingMode === 'unset' || modeDialogOpen) && <TradingModeGate
       mode={tradingMode}
       credentialEntryPath={connection?.secureEntryPath ?? '/secure/credentials'}

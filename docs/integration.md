@@ -36,3 +36,7 @@ CrossEx REST does not provide every candle, current-funding, funding-history, or
 ## Execution controls
 
 Every backend start is locked. Writes require the appropriate API permission, an explicit live-mode acknowledgement, local Host/Origin and intent checks, schema validation, and audit logging. Strategy execution uses acknowledged remote order state, refuses stale or seed prices, reconciles ambiguous outcomes, and pauses when exposure cannot be repaired safely.
+
+## Optional Telegram notifications
+
+When enabled in the local settings panel, the terminal sends only the configured Traditional Chinese message text to the Telegram Bot API at `https://api.telegram.org` (the only new outbound host). The bot token is kept in the OS keychain credential vault and is never included in API responses, audit events, or logs. No API keys or tokens are sent; quantities, rates, and other balance-related numbers are sent only when they are part of the displayed event summary.

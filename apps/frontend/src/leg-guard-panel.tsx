@@ -134,7 +134,7 @@ function LegCell({ leg, asset }: { leg: LegView; asset: string }) {
   </div>;
 }
 
-function Modal({ labelledBy, onClose, children, wide = false }: { labelledBy: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+export function Modal({ labelledBy, onClose, children, wide = false, className = '' }: { labelledBy: string; onClose: () => void; children: ReactNode; wide?: boolean; className?: string }) {
   const dialogRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     dialogRef.current?.focus();
@@ -144,7 +144,7 @@ function Modal({ labelledBy, onClose, children, wide = false }: { labelledBy: st
   }, [onClose]);
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <section
-      className={`transfer-confirm-modal leg-guard-modal${wide ? ' wide' : ''}`}
+      className={`transfer-confirm-modal leg-guard-modal${wide ? ' wide' : ''}${className ? ` ${className}` : ''}`}
       role="dialog"
       aria-modal="true"
       aria-labelledby={labelledBy}

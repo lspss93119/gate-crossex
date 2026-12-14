@@ -23,6 +23,10 @@ import {
   MarketCatalogResponseSchema,
   MarketSizeUnitsSchema,
   MarketSnapshotSchema,
+  NotificationMutationResponseSchema,
+  NotificationResponseSchema,
+  NotificationTestResponseSchema,
+  NotificationTokenMutationResponseSchema,
   PublicMarketSnapshotResponseSchema,
   StrategiesResponseSchema,
   StrategyLogsResponseSchema,
@@ -72,6 +76,8 @@ import {
   type MarketCatalogResponse,
   type MarketSizeUnits,
   type MarketSnapshot,
+  type NotificationResponse,
+  type NotificationSettings,
   type OrderBookSnapshot,
   type PrivateStreamStatus,
   type PublicTrade,
@@ -130,6 +136,8 @@ export type {
   MarketCatalogResponse,
   MarketSizeUnits,
   MarketSnapshot,
+  NotificationResponse,
+  NotificationSettings,
   OrderBookSnapshot,
   PrivateStreamStatus,
   PublicTrade,
@@ -453,6 +461,19 @@ export const api = {
   }),
   updateLegGuardSettings: (settings: LegGuardSettings, csrfToken: string) => request(LegGuardSettingsMutationResponseSchema, '/api/leg-guard/settings', {
     method: 'PATCH', headers: { 'x-gct-trading-intent': 'update-leg-guard-settings' }, body: JSON.stringify({ ...settings, csrfToken }),
+  }),
+  notifications: () => request(NotificationResponseSchema, '/api/notifications'),
+  updateNotificationSettings: (settings: NotificationSettings, csrfToken: string) => request(NotificationMutationResponseSchema, '/api/notifications/settings', {
+    method: 'PATCH', headers: { 'x-gct-trading-intent': 'update-notification-settings' }, body: JSON.stringify({ ...settings, csrfToken }),
+  }),
+  setTelegramToken: (token: string, csrfToken: string) => request(NotificationTokenMutationResponseSchema, '/api/notifications/telegram-token', {
+    method: 'PUT', headers: { 'x-gct-trading-intent': 'set-telegram-token' }, body: JSON.stringify({ token, csrfToken }),
+  }),
+  deleteTelegramToken: (csrfToken: string) => request(NotificationTokenMutationResponseSchema, '/api/notifications/telegram-token', {
+    method: 'DELETE', headers: { 'x-gct-trading-intent': 'delete-telegram-token' }, body: JSON.stringify({ csrfToken }),
+  }),
+  testNotification: (csrfToken: string) => request(NotificationTestResponseSchema, '/api/notifications/test', {
+    method: 'POST', headers: { 'x-gct-trading-intent': 'test-notification' }, body: JSON.stringify({ csrfToken }),
   }),
 };
 

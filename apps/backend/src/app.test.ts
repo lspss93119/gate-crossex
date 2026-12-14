@@ -360,6 +360,39 @@ class FakePublicMarketGateway implements PublicMarketDataGateway {
   }
 }
 
+class FlakyKeychainVault implements CredentialVault {
+  readonly provider = 'os_keychain' as const;
+  readonly availableProviders = ['os_keychain'] as const;
+  readonly credentials = new Map<string, GateCredentials>();
+  failSet = true;
+  failDelete = false;
+
+  async set(profile: string, credentials: GateCredentials): Promise<void> {
+    if (profile === 'telegram-bot-token' && this.failSet) {
+      this.failSet = false;
+      throw new Error('simulated_keychain_write_failure');
+    }
+    this.credentials.set(profile, { ...credentials });
+  }
+
+  async get(profile: string): Promise<GateCredentials | null> {
+    const value = this.credentials.get(profile);
+    return value ? { ...value } : null;
+  }
+
+  async getProvider(profile: string): Promise<'os_keychain' | null> {
+    return this.credentials.has(profile) ? 'os_keychain' : null;
+  }
+
+  async delete(profile: string): Promise<boolean> {
+    if (profile === 'telegram-bot-token' && this.failDelete) {
+      this.failDelete = false;
+      throw new Error('simulated_keychain_delete_failure');
+    }
+    return this.credentials.delete(profile);
+  }
+}
+
 interface TestContext {
   app: FastifyInstance;
   database: Database.Database;
@@ -379,6 +412,9 @@ async function createTestApp(options: {
   directory?: string;
   borosStrategyFetcher?: () => Promise<unknown>;
   borosMarketFeeFetcher?: (marketIds: number[]) => Promise<unknown>;
+  notificationFetcher?: typeof fetch;
+  notificationAllowMemoryTestVault?: boolean;
+  credentialVault?: CredentialVault;
   strategyEngineOptions?: { orderTimeoutMs?: number };
 } = {}): Promise<TestContext> {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'gate-crossex-app-'));
@@ -387,7 +423,7 @@ async function createTestApp(options: {
     GCT_MIGRATIONS_DIR: resolve(process.cwd(), '../../migrations'),
   });
   const database = openDatabase(config.databasePath, config.migrationsDir);
-  const vault = new MemoryCredentialVault();
+  const vault = options.credentialVault ?? new MemoryCredentialVault();
   const gateway = new FakeCrossExGateway();
   const tradingSession = new TradingSession();
   if (options.liveTradingEnabled) {
@@ -406,6 +442,8 @@ async function createTestApp(options: {
     startMarketStream: options.startMarketStream,
     borosStrategyFetcher: options.borosStrategyFetcher,
     borosMarketFeeFetcher: options.borosMarketFeeFetcher,
+    notificationFetcher: options.notificationFetcher,
+    notificationAllowMemoryTestVault: options.notificationAllowMemoryTestVault ?? true,
     strategyEngineOptions: options.strategyEngineOptions,
     logger: false,
   });
@@ -526,7 +564,7 @@ describe('local backend', () => {
       authenticatedTradingEnabled: false,
       tradingMode: 'unset',
       mode: 'live',
-      database: { migrationCount: 21, currentMigration: '0021_leg_guard.sql' },
+      database: { migrationCount: 22, currentMigration: '0022_notifications.sql' },
       security: {
         credentialStorage: 'memory_test_only',
         credentialEntryPath: '/secure/credentials',
@@ -2489,5 +2527,103 @@ describe('local backend', () => {
     expect(response.statusCode).toBe(400);
     expect(gateway.receivedCredentials).toEqual([]);
     expect(await vault.get(DEFAULT_CREDENTIAL_PROFILE)).toBeNull();
+  });
+
+  it('protects Telegram notification settings and never exposes its token', async () => {
+    const notificationFetcher = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const { app, database, vault } = await createTestApp({ notificationFetcher });
+    const host = { host: '127.0.0.1:17840' };
+    const initial = await app.inject({ method: 'GET', url: '/api/notifications', headers: host });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json()).toMatchObject({ tokenConfigured: false, settings: { enabled: false, legGuard: true, fundingFlipCount: 3 } });
+    const csrfToken = initial.json().csrfToken as string;
+    const missingIntent = await app.inject({
+      method: 'PATCH', url: '/api/notifications/settings', headers: { ...host, 'content-type': 'application/json' },
+      payload: { ...initial.json().settings, csrfToken },
+    });
+    expect(missingIntent.statusCode).toBe(403);
+    const missingCsrf = await app.inject({
+      method: 'PATCH', url: '/api/notifications/settings', headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'update-notification-settings' },
+      payload: { ...initial.json().settings },
+    });
+    expect(missingCsrf.statusCode).toBe(403);
+    const saved = await app.inject({
+      method: 'PATCH', url: '/api/notifications/settings', headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'update-notification-settings' },
+      payload: { ...initial.json().settings, enabled: true, chatId: '12345', csrfToken },
+    });
+    expect(saved.statusCode).toBe(200);
+    const tokenResponse = await app.inject({ method: 'GET', url: '/api/notifications', headers: host });
+    const tokenCsrf = tokenResponse.json().csrfToken as string;
+    const configured = await app.inject({
+      method: 'PUT', url: '/api/notifications/telegram-token', headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'set-telegram-token' },
+      payload: { token: '123456:TEST-TOKEN-NOT-REAL', csrfToken: tokenCsrf },
+    });
+    expect(configured.statusCode).toBe(200);
+    expect(configured.body).not.toContain('TEST-TOKEN-NOT-REAL');
+    expect(database.prepare("SELECT payload_json FROM audit_events WHERE type = 'telegram_token_configured'").get()).toEqual({ payload_json: '{"configured":true}' });
+    expect((await vault.get('telegram-bot-token'))?.apiKey).toBe('123456:TEST-TOKEN-NOT-REAL');
+    database.prepare(`INSERT INTO credential_metadata (id, label, provider, created_at, last_verified_at) VALUES (?, ?, ?, ?, ?)`)
+      .run('telegram-bot-token', 'Telegram bot', 'memory_test_only', new Date().toISOString(), null);
+    const connection = await app.inject({ method: 'GET', url: '/api/onboarding/connection', headers: host });
+    expect(connection.statusCode).toBe(200);
+    expect(connection.json().profiles).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: 'telegram-bot-token' })]));
+    expect(connection.json().activeProfileId).not.toBe('telegram-bot-token');
+    const testCsrf = configured.json().csrfToken as string;
+    const tested = await app.inject({
+      method: 'POST', url: '/api/notifications/test', headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'test-notification' },
+      payload: { csrfToken: testCsrf },
+    });
+    expect(tested.statusCode).toBe(200);
+    expect(tested.json().ok).toBe(true);
+    expect(notificationFetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects Telegram token storage when the app vault is not keychain-backed', async () => {
+    const { app, vault } = await createTestApp({ notificationAllowMemoryTestVault: false });
+    const host = { host: '127.0.0.1:17840' };
+    const initial = await app.inject({ method: 'GET', url: '/api/notifications', headers: host });
+    const response = await app.inject({
+      method: 'PUT', url: '/api/notifications/telegram-token',
+      headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'set-telegram-token' },
+      payload: { token: '123456:TEST-TOKEN-NOT-REAL', csrfToken: initial.json().csrfToken },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ error: 'telegram_token_keychain_required', csrfToken: expect.any(String) });
+    expect(await vault.get('telegram-bot-token')).toBeNull();
+  });
+
+  it('returns a fresh CSRF token after Telegram vault failures so PUT and DELETE can retry immediately', async () => {
+    const vault = new FlakyKeychainVault();
+    const { app } = await createTestApp({ credentialVault: vault });
+    const host = { host: '127.0.0.1:17840' };
+    const initial = await app.inject({ method: 'GET', url: '/api/notifications', headers: host });
+    const firstPut = await app.inject({
+      method: 'PUT', url: '/api/notifications/telegram-token',
+      headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'set-telegram-token' },
+      payload: { token: '123456:TEST-TOKEN-NOT-REAL', csrfToken: initial.json().csrfToken },
+    });
+    expect(firstPut.statusCode).toBe(400);
+    expect(firstPut.json().csrfToken).toEqual(expect.any(String));
+    const secondPut = await app.inject({
+      method: 'PUT', url: '/api/notifications/telegram-token',
+      headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'set-telegram-token' },
+      payload: { token: '123456:TEST-TOKEN-NOT-REAL', csrfToken: firstPut.json().csrfToken },
+    });
+    expect(secondPut.statusCode).toBe(200);
+
+    vault.failDelete = true;
+    const firstDelete = await app.inject({
+      method: 'DELETE', url: '/api/notifications/telegram-token',
+      headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'delete-telegram-token' },
+      payload: { csrfToken: secondPut.json().csrfToken },
+    });
+    expect(firstDelete.statusCode).toBe(500);
+    expect(firstDelete.json().csrfToken).toEqual(expect.any(String));
+    const secondDelete = await app.inject({
+      method: 'DELETE', url: '/api/notifications/telegram-token',
+      headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'delete-telegram-token' },
+      payload: { csrfToken: firstDelete.json().csrfToken },
+    });
+    expect(secondDelete.statusCode).toBe(200);
   });
 });

@@ -30,8 +30,8 @@ describe('database migrations', () => {
 
     expect(readDatabaseStatus(first)).toEqual({
       state: 'ok',
-      migrationCount: 21,
-      currentMigration: '0021_leg_guard.sql',
+      migrationCount: 22,
+      currentMigration: '0022_notifications.sql',
     });
     const orderColumns = first.prepare('PRAGMA table_info(execution_orders)').all() as Array<{ name: string }>;
     expect(orderColumns.map((column) => column.name)).toContain('failure_reason');
@@ -48,7 +48,7 @@ describe('database migrations', () => {
     first.close();
 
     const reopened = openDatabase(location.path, migrationsDir);
-    expect(readDatabaseStatus(reopened).migrationCount).toBe(21);
+    expect(readDatabaseStatus(reopened).migrationCount).toBe(22);
     reopened.close();
   });
 
@@ -143,7 +143,7 @@ describe('database migrations', () => {
     const database = openDatabase(location.path, resolve(process.cwd(), '../../migrations'));
     const columns = database.prepare('PRAGMA table_info(audit_events)').all() as Array<{ name: string }>;
     expect(columns.map((column) => column.name)).toContain('correlation_id');
-    expect(readDatabaseStatus(database).currentMigration).toBe('0021_leg_guard.sql');
+    expect(readDatabaseStatus(database).currentMigration).toBe('0022_notifications.sql');
     database.close();
   });
 
