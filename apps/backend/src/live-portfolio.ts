@@ -322,8 +322,10 @@ export class LivePortfolioStore {
     const value = parsed.data;
     const positions = this.current.snapshot.futuresPositions;
     const existing = positions.find((position) => position.positionId === value.position_id);
-    const quantity = value.position_qty ?? existing?.quantity ?? '0';
-    if (value.position_side === 'NONE' || Number(quantity) === 0) {
+    const pushedQuantity = value.position_qty ?? existing?.quantity ?? '0';
+    // Only a zero quantity closes a position. Gate also pushes position_side NONE for positions that are
+    // still open (seen around funding settlement); then keep the known side and its quantity sign.
+    if (Number(pushedQuantity) === 0) {
       this.current = {
         ...this.current,
         snapshot: {
@@ -333,11 +335,15 @@ export class LivePortfolioStore {
       };
       return existing !== undefined;
     }
+    const sideless = value.position_side === 'NONE' && existing !== undefined;
+    const positionSide = sideless ? existing.positionSide : value.position_side;
+    const magnitude = pushedQuantity.replace(/^-/, '');
+    const quantity = sideless ? (existing.quantity.startsWith('-') ? `-${magnitude}` : magnitude) : pushedQuantity;
     const now = new Date().toISOString();
     const position: PortfolioFuturesPosition = {
       positionId: value.position_id,
       symbol: value.symbol,
-      positionSide: value.position_side,
+      positionSide,
       initialMargin: value.initial_margin ?? existing?.initialMargin ?? '0',
       maintenanceMargin: value.maintenance_margin ?? existing?.maintenanceMargin ?? '0',
       quantity,

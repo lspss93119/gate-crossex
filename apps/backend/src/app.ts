@@ -626,6 +626,17 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       const positionCountBefore = livePortfolio.snapshot()?.snapshot.futuresPositions.length ?? 0;
       livePortfolio.ingest(event);
       const positionCountAfter = livePortfolio.snapshot()?.snapshot.futuresPositions.length ?? 0;
+      if (event.channel === 'position' && (event.payload as Record<string, unknown>).position_side === 'NONE') {
+        const payload = event.payload as Record<string, unknown>;
+        app.log.info({ symbol: payload.symbol, positionQty: payload.position_qty, updateTime: payload.update_time },
+          'private position push without a side; confirming with REST');
+      }
+      const sidelessPush = event.channel === 'position' && (event.payload as Record<string, unknown>).position_side === 'NONE';
+      if (sidelessPush && Date.now() - lastPushRemovalRefreshAt > 10_000) {
+        // A sideless push may be a close without a quantity; let REST decide.
+        lastPushRemovalRefreshAt = Date.now();
+        triggerPortfolioRefresh?.();
+      }
       if (event.channel === 'position' && positionCountAfter < positionCountBefore) {
         // A push removed a position. Gate has been seen sending quantity 0 for open positions around
         // funding settlement, so confirm against REST instead of trusting the removal for minutes.

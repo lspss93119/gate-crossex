@@ -238,6 +238,16 @@ describe('live portfolio store', () => {
     store.stop();
   });
 
+  it('keeps an open position when the push says NONE with a non-zero quantity', () => {
+    const store = new LivePortfolioStore(response(), stream);
+    store.ingest({
+      channel: 'position',
+      payload: { position_id: 'position-1', symbol: 'BINANCE_FUTURE_BTC_USDT', position_side: 'NONE', position_qty: '0.02' },
+    });
+    expect(store.snapshot()?.snapshot.futuresPositions[0]).toMatchObject({ positionSide: 'LONG', quantity: '0.02' });
+    store.stop();
+  });
+
   it('buffers early websocket events until the REST bootstrap arrives', () => {
     const store = new LivePortfolioStore(null, stream);
     store.ingest({

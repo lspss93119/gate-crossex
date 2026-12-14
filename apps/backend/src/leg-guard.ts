@@ -153,6 +153,10 @@ export function evaluateLegGuard(input: LegGuardEvaluationInput): LegGuardEvalua
   if (unavailable) return output('normal', null, input.mismatchSince, false);
   if (!positionDirectionMatches(input.left, input.group.leftDirection)
     || !positionDirectionMatches(input.right, input.group.rightDirection)) {
+    if (input.source === 'websocket') {
+      const started = input.mismatchSince ?? input.now;
+      return input.now - started >= input.graceSeconds * 1_000 ? pushOnly(started) : output('warning', AWAITING_CONFIRMATION, started);
+    }
     return output('single_leg', 'direction_mismatch', input.now);
   }
   if (input.immediateReason) return output('single_leg', input.immediateReason, input.now);
