@@ -46,6 +46,8 @@ describe('ScannerService', () => {
     expect(first.progress.status).toBe('completed');
     expect(first.openInterestCoverage).toHaveLength(2);
     expect(first.diagnostics.evaluatedPairs).toBe(2);
+    expect(first.diagnostics.candidatePairs).toBe(2);
+    expect(first.diagnostics.listedPairs).toBe(first.diagnostics.outcomes.open + first.diagnostics.outcomes.spread + first.diagnostics.outcomes.watch);
     expect(first.diagnostics.exclusions.missingOi).toBe(0);
     expect(notifications).toHaveLength(1);
     const forwardSymbols = ['BINANCE_FUTURE_BTC_USDT', 'OKX_FUTURE_BTC_USDT'];

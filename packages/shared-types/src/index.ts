@@ -155,6 +155,10 @@ export type ScannerOpenInterestCoverage = z.infer<typeof ScannerOpenInterestCove
 
 export const ScannerDiagnosticsSchema = z.object({
   evaluatedPairs: z.number().int().nonnegative(),
+  candidatePairs: z.number().int().nonnegative(),
+  dataAvailablePairs: z.number().int().nonnegative(),
+  scoredPairs: z.number().int().nonnegative(),
+  listedPairs: z.number().int().nonnegative(),
   outcomes: z.object({ open: z.number().int().nonnegative(), spread: z.number().int().nonnegative(), watch: z.number().int().nonnegative(), hidden: z.number().int().nonnegative() }),
   exclusions: z.object({
     belowEntryGate: z.number().int().nonnegative(),
@@ -175,6 +179,8 @@ export const ScannerVenueFreshnessSchema = z.object({
   newestOpenInterestAt: z.string().nullable(),
   staleSymbols: z.number().int().nonnegative(),
   missingSymbols: z.number().int().nonnegative(),
+  maintainedSymbols: z.number().int().nonnegative(),
+  pausedSymbols: z.number().int().nonnegative(),
   pausedUntil: z.string().nullable(),
   pauseReason: z.string().nullable(),
 });

@@ -88,6 +88,10 @@ function progress(status: ScannerProgress['status'], completed: number, total: n
 function emptyDiagnostics(missingOi = 0, evaluatedPairs = 0): ScannerDiagnostics {
   return ScannerDiagnosticsSchema.parse({
     evaluatedPairs,
+    candidatePairs: evaluatedPairs + missingOi,
+    dataAvailablePairs: 0,
+    scoredPairs: 0,
+    listedPairs: 0,
     outcomes: { open: 0, spread: 0, watch: 0, hidden: 0 },
     exclusions: { belowEntryGate: 0, insufficientHistory: 0, dataGap: 0, dataUnavailable: 0, priceRange: 0, missingPrice: 0, missingOi },
   });
@@ -191,7 +195,9 @@ export class ScannerService {
       this.oiCoverage = 'coverage' in openInterest ? [...openInterest.coverage] : [];
       const universeInput = { items: catalog.items, openInterestUsd: oi, minOpenInterestUsd: this.settingsValue.minOpenInterestUsd };
       const pairs = buildScannerUniverse(universeInput);
-      const diagnostics = emptyDiagnostics(countMissingOpenInterestPairs(universeInput), pairs.length);
+      const diagnosticsOpenInterest = new Map(oi);
+      for (const [symbol, value] of diagnosticsOpenInterest) if (!Number.isFinite(value) || value < this.settingsValue.minOpenInterestUsd) diagnosticsOpenInterest.delete(symbol);
+      const diagnostics = emptyDiagnostics(countMissingOpenInterestPairs({ ...universeInput, openInterestUsd: diagnosticsOpenInterest }), pairs.length);
       const symbols = [...new Set(pairs.flatMap((pair) => [pair.shortSymbol, pair.longSymbol]))];
       this.progressValue = progress('running', 0, symbols.length * 2 + pairs.length, 'scanner_phase_funding_history', runId);
       const funding = this.dependencies.loadFundingHistory(symbols, this.settingsValue.requiredDataDays);
@@ -226,10 +232,18 @@ export class ScannerService {
           estimatedNet7d: safeNumber(metrics.estimatedNet7d), verdict: metrics.verdict,
           excludedReason: metrics.excludedReason, sortedValue: safeNumber(metrics.realized7d - this.settingsValue.roundTripCost),
         });
+        const dataExcluded = result.excludedReason === 'data_unavailable'
+          || result.excludedReason === 'insufficient_history'
+          || result.excludedReason === 'funding_gap'
+          || result.excludedReason === 'funding_unavailable'
+          || result.excludedReason === 'price_unavailable';
+        if (!dataExcluded) diagnostics.dataAvailablePairs += 1;
+        if (!dataExcluded && result.excludedReason !== 'price_volatility' && result.realized24h >= this.settingsValue.entry24h) diagnostics.scoredPairs += 1;
         if (result.verdict === '可开') diagnostics.outcomes.open += 1;
         else if (result.verdict === '等价差') diagnostics.outcomes.spread += 1;
         else if (result.verdict === '观察') diagnostics.outcomes.watch += 1;
         else diagnostics.outcomes.hidden += 1;
+        if (result.verdict !== '不列') diagnostics.listedPairs += 1;
         if (result.excludedReason === 'insufficient_history') diagnostics.exclusions.insufficientHistory += 1;
         else if (result.excludedReason === 'data_unavailable') diagnostics.exclusions.dataUnavailable += 1;
         else if (result.excludedReason === 'funding_gap' || result.excludedReason === 'funding_unavailable') diagnostics.exclusions.dataGap += 1;

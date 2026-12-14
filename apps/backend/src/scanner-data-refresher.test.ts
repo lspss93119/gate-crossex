@@ -18,18 +18,78 @@ function candle(startTime: number): Candle { return { startTime, open: '100', hi
 function setup(gateway: Partial<PublicMarketDataGateway>, now = NOW, prioritySymbols: () => readonly string[] = () => []) {
   const database = openDatabase(':memory:', resolve(process.cwd(), '../../migrations'));
   const calls: { funding: Array<[number, number]>; candles: number[]; oi: number } = { funding: [], candles: [], oi: 0 };
+  const progress: Array<{ completed: number; total: number }> = [];
   const refresher = new ScannerDataRefresher(database, gateway as PublicMarketDataGateway, {
     now: () => now,
     sleep: async () => undefined,
     loadCatalog: () => ({ items: [item()], fetchedAt: new Date(now).toISOString() }),
     requiredDataDays: () => 30,
     prioritySymbols,
+    setProgress: (value) => progress.push({ completed: value.completed, total: value.total }),
     warn: () => undefined,
   });
-  return { database, refresher, calls };
+  return { database, refresher, calls, progress };
 }
 
 describe('ScannerDataRefresher', () => {
+  it('does not spend rate-limit wait time on symbols that are already up to date', async () => {
+    let now = NOW;
+    const sleep = vi.fn(async (milliseconds: number) => { now += milliseconds; });
+    const database = openDatabase(':memory:', resolve(process.cwd(), '../../migrations'));
+    const items = Array.from({ length: 20 }, (_, index) => ({ ...item(), symbol: `BINANCE_FUTURE_D${index}_USDT` }));
+    const refresher = new ScannerDataRefresher(database, {
+      queryOpenInterestValue: async () => '2000000',
+      queryFundingHistory: async (_symbol: string, _from: number, to: number) => [{ timestamp: to - HOUR, rate: '0.0001' }],
+      queryCandles: async () => [candle(Math.floor(NOW / (4 * HOUR)) * 4 * HOUR - 4 * HOUR)],
+    } as unknown as PublicMarketDataGateway, {
+      now: () => now, sleep, loadCatalog: () => ({ items, fetchedAt: new Date(NOW).toISOString() }), requiredDataDays: () => 30, warn: () => undefined,
+    });
+    refresher.start();
+    await refresher.run();
+    await refresher.run(); // first cycle caches OI; the second fills history for symbols above the OI gate
+    await refresher.stop();
+    sleep.mockClear();
+    const second = new ScannerDataRefresher(database, {
+      queryOpenInterestValue: async () => { throw new Error('unexpected'); },
+      queryFundingHistory: async () => { throw new Error('unexpected'); },
+      queryCandles: async () => { throw new Error('unexpected'); },
+    } as unknown as PublicMarketDataGateway, {
+      now: () => now, sleep, loadCatalog: () => ({ items, fetchedAt: new Date(NOW).toISOString() }), requiredDataDays: () => 30, warn: () => undefined,
+    });
+    second.start();
+    await second.run();
+    await second.stop();
+    expect(sleep).not.toHaveBeenCalled();
+    database.close();
+  });
+
+  it('stops at the next request boundary instead of finishing the whole cycle, without recording failures', async () => {
+    const database = openDatabase(':memory:', resolve(process.cwd(), '../../migrations'));
+    const items = Array.from({ length: 50 }, (_, index) => ({ ...item(), symbol: `BINANCE_FUTURE_C${index}_USDT` }));
+    let oiCalls = 0;
+    let releaseSleep: (() => void) | null = null;
+    const refresher = new ScannerDataRefresher(database, {
+      queryOpenInterestValue: async () => { oiCalls += 1; return '2000000'; },
+      queryFundingHistory: async () => [],
+      queryCandles: async () => [],
+    } as unknown as PublicMarketDataGateway, {
+      now: () => NOW,
+      sleep: async () => await new Promise<void>((resolve) => { releaseSleep = resolve; }),
+      loadCatalog: () => ({ items, fetchedAt: new Date(NOW).toISOString() }),
+      requiredDataDays: () => 30,
+      warn: () => undefined,
+    });
+    refresher.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const stopping = refresher.stop();
+    (releaseSleep as (() => void) | null)?.();
+    await stopping;
+    expect(oiCalls).toBeLessThan(items.length);
+    const failures = database.prepare('SELECT COUNT(*) AS count FROM scanner_data_failures').get() as { count: number };
+    expect(failures.count).toBe(0);
+    database.close();
+  });
+
   it('fetches an initial window, then only the funding tail and no request when the settlement is not due', async () => {
     const calls: Array<[number, number]> = [];
     const { database, refresher } = setup({
@@ -120,6 +180,20 @@ describe('ScannerDataRefresher', () => {
     expect(fundingRequests).toBe(1);
     expect(candleRequests).toBe(1);
     expect(refresher.progress().total).toBe(2 + 2);
+    await refresher.stop();
+    database.close();
+  });
+
+  it('never reports completed work beyond the tasks actually scheduled in the cycle', async () => {
+    const { database, refresher, progress } = setup({
+      queryOpenInterestValue: async () => '2000000',
+      queryFundingHistory: async () => [],
+      queryCandles: async () => [],
+    }, NOW, () => [symbol]);
+    refresher.start();
+    await refresher.run();
+    expect(progress.every((value) => value.completed <= value.total)).toBe(true);
+    expect(refresher.progress().completed).toBe(refresher.progress().total);
     await refresher.stop();
     database.close();
   });

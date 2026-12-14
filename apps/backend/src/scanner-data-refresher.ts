@@ -44,6 +44,8 @@ export const SCANNER_VENUE_LANE_CONCURRENCY: Readonly<Record<FundingStatVenue, n
   HYPERLIQUID: 2, DERIBIT: 3, LIGHTER: 3,
 };
 
+class ScannerRefreshStopped extends Error { constructor() { super('scanner_refresh_stopped'); } }
+
 interface Catalog { items: readonly CrossExInstrument[]; fetchedAt: string; }
 interface PauseState { until: number; backoffMs: number; loggedUntil: number; reason: string; }
 export interface ScannerDataRefresherOptions {
@@ -119,7 +121,8 @@ export class ScannerDataRefresher {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    await this.running;
+    // In-flight lanes stop at their next request boundary; never wait for a whole cycle.
+    await this.running?.catch(() => undefined);
   }
 
   async run(): Promise<void> {
@@ -131,32 +134,37 @@ export class ScannerDataRefresher {
   }
 
   freshness(catalog: Catalog, symbols: readonly string[], now = this.now()): ScannerVenueFreshness[] {
-    void symbols;
     const rows = scannerCandidates(catalog.items);
-    const oiRows = this.database.prepare('SELECT symbol, open_interest_usd, fetched_at, status FROM scanner_open_interest_cache WHERE symbol IN (' + rows.map(() => '?').join(',') + ')').all(...rows.map((item) => item.symbol)) as Array<{ symbol: string; open_interest_usd: number | null; fetched_at: string; status: string }>;
+    const oiRows = rows.length === 0 ? [] : this.database.prepare('SELECT symbol, open_interest_usd, fetched_at, status FROM scanner_open_interest_cache WHERE symbol IN (' + rows.map(() => '?').join(',') + ')').all(...rows.map((item) => item.symbol)) as Array<{ symbol: string; open_interest_usd: number | null; fetched_at: string; status: string }>;
     const oi = new Map(oiRows.map((row) => [row.symbol, row]));
+    const priority = new Set([...(this.options.prioritySymbols?.() ?? []), ...symbols]);
     const result: ScannerVenueFreshness[] = [];
     for (const venue of VENUES) {
       const venueRows = rows.filter((item) => item.exchangeType === venue);
+      const maintained = venueRows.filter((item) => priority.has(item.symbol) || this.cachedOpenInterest(item.symbol) >= this.minOpenInterestUsd());
       const funding = new Map(venueRows.map((item) => [item.symbol, readFundingHistoryCoverage(this.database, item.symbol)]));
       const candles = new Map(venueRows.map((item) => [item.symbol, (this.database.prepare('SELECT MAX(start_time) AS latest FROM candle_cache WHERE symbol = ? AND interval = ?').get(item.symbol, '4h') as { latest: number | null }).latest]));
       const newest = (values: number[]) => values.length ? new Date(Math.max(...values)).toISOString() : null;
       const oiFresh = venueRows.filter((item) => { const row = oi.get(item.symbol); return row && row.status === 'ok' && now - Date.parse(row.fetched_at) < OI_REFRESH_MS; });
       const pause = this.pauses.get(venue);
+      const overdue = (item: CrossExInstrument): boolean => !oiFresh.some((candidate) => candidate.symbol === item.symbol)
+        || !funding.get(item.symbol) || funding.get(item.symbol)!.coveredTo + intervalHours(item.symbol) * 60 * 60_000 <= now
+        || (candles.get(item.symbol) ?? null) === null || candles.get(item.symbol)! < Math.floor(now / HOUR4) * HOUR4 - HOUR4;
+      const paused = Boolean(pause && pause.until > now);
       result.push({
         venue,
         newestFundingAt: newest([...funding.values()].flatMap((row) => row ? [row.coveredTo] : [])),
         newestCandleAt: newest([...candles.values()].flatMap((latest) => latest === null ? [] : [latest])),
         newestOpenInterestAt: newest(oiRows.filter((row) => row.status === 'ok' && venueRows.some((item) => item.symbol === row.symbol)).map((row) => Date.parse(row.fetched_at)).filter(Number.isFinite)),
-        staleSymbols: venueRows.filter((item) => !oiFresh.some((candidate) => candidate.symbol === item.symbol)
-          || !funding.get(item.symbol) || funding.get(item.symbol)!.coveredTo + intervalHours(item.symbol) * 60 * 60_000 <= now
-          || (candles.get(item.symbol) ?? null) === null || candles.get(item.symbol)! < Math.floor(now / HOUR4) * HOUR4 - HOUR4).length,
-        missingSymbols: venueRows.filter((item) => {
+        staleSymbols: maintained.filter(overdue).length,
+        missingSymbols: maintained.filter((item) => {
           const oiRow = oi.get(item.symbol);
           return !oiRow || oiRow.status !== 'ok' || oiRow.open_interest_usd === null || !funding.get(item.symbol) || candles.get(item.symbol) === null;
         }).length,
-        pausedUntil: pause && pause.until > now ? new Date(pause.until).toISOString() : null,
-        pauseReason: pause && pause.until > now ? pause.reason : null,
+        maintainedSymbols: maintained.length,
+        pausedSymbols: paused ? maintained.filter(overdue).length : 0,
+        pausedUntil: paused ? new Date(pause!.until).toISOString() : null,
+        pauseReason: paused ? pause!.reason : null,
       });
     }
     return result;
@@ -173,22 +181,25 @@ export class ScannerDataRefresher {
     // Deliberately snapshot the existing OI cache before refreshing OI. A symbol which
     // crosses the threshold during this cycle receives its initial history fill next cycle.
     const dataSymbols = symbols.filter((symbol) => priority.has(symbol) || this.cachedOpenInterest(symbol) >= this.minOpenInterestUsd());
-    const total = symbols.length + dataSymbols.length * 2;
     this.cycleFailures = new Map();
     let completed = 0;
+    let total = 0;
     let changed = 0;
-    this.setProgress({ status: 'running', phase: 'scanner_refresh_open_interest', completed, total, changed, lastRunAt: this.progressValue.lastRunAt, error: null });
+    let phase = 'scanner_refresh_open_interest';
+    const report = () => this.setProgress({ status: 'running', phase, completed: Math.min(completed, total), total, changed, lastRunAt: this.progressValue.lastRunAt, error: null });
+    const scheduled = (nextPhase: string) => { phase = nextPhase; total += 1; report(); };
+    const completedTask = () => { completed = Math.min(total, completed + 1); report(); };
+    report();
     try {
-      changed += await this.refreshOpenInterest(eligible);
-      completed += symbols.length;
-      this.setProgress({ status: 'running', phase: 'scanner_refresh_funding', completed, total, changed, lastRunAt: this.progressValue.lastRunAt, error: null });
-      changed += await this.refreshFunding(dataSymbols, priority, () => { completed += 1; this.setProgress({ status: 'running', phase: 'scanner_refresh_funding', completed, total, changed, lastRunAt: this.progressValue.lastRunAt, error: null }); });
-      completed += dataSymbols.length;
-      this.setProgress({ status: 'running', phase: 'scanner_refresh_candles', completed, total, changed, lastRunAt: this.progressValue.lastRunAt, error: null });
-      changed += await this.refreshCandles(dataSymbols, priority, () => { completed += 1; this.setProgress({ status: 'running', phase: 'scanner_refresh_candles', completed, total, changed, lastRunAt: this.progressValue.lastRunAt, error: null }); });
+      changed += await this.refreshOpenInterest(eligible, () => scheduled('scanner_refresh_open_interest'), completedTask);
+      phase = 'scanner_refresh_funding'; report();
+      changed += await this.refreshFunding(dataSymbols, priority, () => scheduled('scanner_refresh_funding'), completedTask);
+      phase = 'scanner_refresh_candles'; report();
+      changed += await this.refreshCandles(dataSymbols, priority, () => scheduled('scanner_refresh_candles'), completedTask);
       this.flushAggregatedFailures();
       const lastRunAt = new Date(this.now()).toISOString();
-      this.setProgress({ status: 'completed', phase: 'scanner_refresh_completed', completed: total, total, changed, lastRunAt, error: null });
+      completed = Math.min(completed, total);
+      this.setProgress({ status: 'completed', phase: 'scanner_refresh_completed', completed, total, changed, lastRunAt, error: null });
       if (changed > 0 && !this.stopped) this.options.onChanged?.();
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'SCANNER_REFRESH_FAILED';
@@ -203,7 +214,7 @@ export class ScannerDataRefresher {
     return row?.status === 'ok' && row.open_interest_usd !== null && Number.isFinite(row.open_interest_usd) ? row.open_interest_usd : 0;
   }
 
-  private async refreshOpenInterest(items: readonly CrossExInstrument[]): Promise<number> {
+  private async refreshOpenInterest(items: readonly CrossExInstrument[], onScheduled: () => void, onCompleted: () => void): Promise<number> {
     const perVenue = await Promise.all(VENUES.map(async (venue) => {
       let changed = 0;
       if (this.isPaused(venue)) return 0;
@@ -216,7 +227,10 @@ export class ScannerDataRefresher {
       if (stale.length === 0) return 0;
       try {
         if (this.gateway.queryVenueFundingStats) {
-          const stats = await this.lane([venue], venue, async () => await this.gateway.queryVenueFundingStats?.(venue) ?? [], 'oi');
+          onScheduled();
+          let stats: VenueFundingStat[] = [];
+          try { stats = await this.lane([venue], venue, async () => await this.gateway.queryVenueFundingStats?.(venue) ?? [], 'oi'); }
+          finally { onCompleted(); }
           this.recovered(venue);
           if (stats.length > 0) {
             const bySymbol = new Map(stats.map((stat) => [keyForStat(stat), stat.openInterestValue]));
@@ -235,6 +249,7 @@ export class ScannerDataRefresher {
         if (venue === 'BINANCE' && this.gateway.queryOpenInterestValue) {
           changed += await this.runItems(stale, venue, async (symbol) => {
             if (this.isPaused(venue) || this.failureCooling(symbol, 'open_interest')) return 0;
+            onScheduled();
             try {
               const value = await this.gateway.queryOpenInterestValue?.(symbol);
               this.recovered(venue);
@@ -244,7 +259,7 @@ export class ScannerDataRefresher {
               this.recordFailure(symbol, venue, 'open_interest', error);
               this.handleError(venue, error, symbol);
               return 0;
-            }
+            } finally { onCompleted(); }
           }, 'oi');
         }
       } catch (error) {
@@ -256,17 +271,16 @@ export class ScannerDataRefresher {
     return perVenue.reduce((sum, value) => sum + value, 0);
   }
 
-  private async refreshFunding(symbols: readonly string[], priority: ReadonlySet<string>, onDone: () => void): Promise<number> {
+  private async refreshFunding(symbols: readonly string[], priority: ReadonlySet<string>, onScheduled: () => void, onCompleted: () => void): Promise<number> {
     const perVenue = await Promise.all(VENUES.map(async (venue) => {
       let changed = 0;
       const venueSymbols = symbols.filter((symbol) => venueOf(symbol) === venue).sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)));
       changed += await this.runItems(venueSymbols, venue, async (symbol) => {
-        if (this.isPaused(venue) || !this.gateway.queryFundingHistory || this.failureCooling(symbol, 'funding')) { onDone(); return 0; }
+        if (this.isPaused(venue) || !this.gateway.queryFundingHistory || !this.fundingDue(symbol)) return 0;
         const now = this.now();
         const coverage = readFundingHistoryCoverage(this.database, symbol);
-        const native = intervalHours(symbol) * 60 * 60_000;
         const start = coverage ? coverage.coveredTo - TAIL_OVERLAP_MS : now - (this.requiredDataDays() + 2) * DAY;
-        if (coverage && coverage.coveredTo + native > now) { onDone(); return 0; }
+        onScheduled();
         try {
           const points = await this.gateway.queryFundingHistory(symbol, Math.max(0, start), now);
           this.recovered(venue);
@@ -279,23 +293,21 @@ export class ScannerDataRefresher {
           this.handleError(venue, error, symbol);
           return 0;
         }
-        finally { onDone(); }
-      }, 'funding');
+        finally { onCompleted(); }
+      }, 'funding', (symbol) => this.fundingDue(symbol));
       return changed;
     }));
     return perVenue.reduce((sum, value) => sum + value, 0);
   }
 
-  private async refreshCandles(symbols: readonly string[], priority: ReadonlySet<string>, onDone: () => void): Promise<number> {
+  private async refreshCandles(symbols: readonly string[], priority: ReadonlySet<string>, onScheduled: () => void, onCompleted: () => void): Promise<number> {
     if (!this.gateway.queryCandles) return 0;
     const perVenue = await Promise.all(VENUES.map(async (venue) => {
       let changed = 0;
       const venueSymbols = symbols.filter((symbol) => venueOf(symbol) === venue).sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)));
       changed += await this.runItems(venueSymbols, venue, async (symbol) => {
-        if (this.isPaused(venue) || this.failureCooling(symbol, 'candles')) { onDone(); return 0; }
-        const row = this.database.prepare('SELECT MAX(start_time) AS latest FROM candle_cache WHERE symbol = ? AND interval = ?').get(symbol, '4h') as { latest: number | null };
-        const closed = Math.floor(this.now() / HOUR4) * HOUR4 - HOUR4;
-        if (row.latest !== null && row.latest >= closed) { onDone(); return 0; }
+        if (this.isPaused(venue) || !this.candlesDue(symbol)) return 0;
+        onScheduled();
         try {
           const candles = await this.gateway.queryCandles?.(symbol, '4h', 300);
           this.recovered(venue);
@@ -303,19 +315,32 @@ export class ScannerDataRefresher {
           this.clearFailure(symbol, 'candles');
           return candles && candles.length > 0 ? 1 : 0;
         } catch (error) { this.recordFailure(symbol, venue, 'candles', error); this.handleError(venue, error, symbol); return 0; }
-        finally { onDone(); }
-      }, 'candles');
+        finally { onCompleted(); }
+      }, 'candles', (symbol) => this.candlesDue(symbol));
       return changed;
     }));
     return perVenue.reduce((sum, value) => sum + value, 0);
   }
 
-  private async runItems(items: readonly string[] | readonly CrossExInstrument[], venue: FundingStatVenue, task: (symbol: string) => Promise<number>, laneKind = 'default'): Promise<number> {
-    const symbols = items.map((item) => typeof item === 'string' ? item : item.symbol);
+  private fundingDue(symbol: string): boolean {
+    if (this.failureCooling(symbol, 'funding')) return false;
+    const coverage = readFundingHistoryCoverage(this.database, symbol);
+    return !coverage || coverage.coveredTo + intervalHours(symbol) * 60 * 60_000 <= this.now();
+  }
+
+  private candlesDue(symbol: string): boolean {
+    if (this.failureCooling(symbol, 'candles')) return false;
+    const row = this.database.prepare('SELECT MAX(start_time) AS latest FROM candle_cache WHERE symbol = ? AND interval = ?').get(symbol, '4h') as { latest: number | null };
+    return row.latest === null || row.latest < Math.floor(this.now() / HOUR4) * HOUR4 - HOUR4;
+  }
+
+  private async runItems(items: readonly string[] | readonly CrossExInstrument[], venue: FundingStatVenue, task: (symbol: string) => Promise<number>, laneKind = 'default', due: (symbol: string) => boolean = () => true): Promise<number> {
+    // Only symbols that will actually send a request take a rate-limit slot; up-to-date ones are skipped for free.
+    const symbols = items.map((item) => typeof item === 'string' ? item : item.symbol).filter(due);
     const concurrency = SCANNER_VENUE_LANE_CONCURRENCY[venue];
     let cursor = 0; let total = 0;
     const worker = async () => {
-      while (cursor < symbols.length) {
+      while (cursor < symbols.length && !this.stopped) {
         const symbol = symbols[cursor++];
         if (!symbol) continue;
         total += await this.lane([], venue, async () => await task(symbol), laneKind);
@@ -334,6 +359,7 @@ export class ScannerDataRefresher {
       ? 250 : SCANNER_VENUE_LANE_SPACING_MS[venue];
     const wait = (this.nextStartAt.get(key) ?? 0) - this.now();
     if (wait > 0) await this.sleep(wait);
+    if (this.stopped) throw new ScannerRefreshStopped();
     this.nextStartAt.set(key, this.now() + spacing);
     return await task();
   }
@@ -343,6 +369,7 @@ export class ScannerDataRefresher {
   private recovered(venue: FundingStatVenue): void { this.pauses.delete(venue); }
 
   private handleError(venue: FundingStatVenue, error: unknown, symbol?: string): void {
+    if (error instanceof ScannerRefreshStopped) return;
     void symbol;
     if (!rateLimited(error)) { this.noteFailure(venue, errorReason(error)); return; }
     const previous = this.pauses.get(venue);
@@ -360,6 +387,7 @@ export class ScannerDataRefresher {
   }
 
   private recordFailure(symbol: string, venue: FundingStatVenue, dataKind: ScannerDataKind, error: unknown): void {
+    if (error instanceof ScannerRefreshStopped) return;
     const reason = errorReason(error);
     recordScannerDataFailure(
       this.database, symbol, dataKind, venue, reason, new Date(this.now()).toISOString(),
