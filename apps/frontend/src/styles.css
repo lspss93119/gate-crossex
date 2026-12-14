@@ -2605,3 +2605,23 @@ html[data-theme='light'] .scanner-toolbar { background: #f8fafc; }
   .scanner-table tr:not(.scanner-details-row) td:nth-child(9) button { width: auto; }
   .scanner-table tbody > tr:not(.scanner-details-row) { height: auto; }
 }
+
+/* Scanner table, desktop: fill the panel, spread slack evenly, headers aligned with their cells. */
+@media (min-width: 761px) {
+  .scanner-table-wrap { max-width: none; justify-self: stretch; }
+  .scanner-table { width: 100%; }
+  .scanner-table .scanner-col-spacer, .scanner-table th:nth-child(10), .scanner-table td:nth-child(10) { display: none; width: 0; }
+  .scanner-table th, .scanner-table td { padding: 7px 14px; }
+  .scanner-table th:nth-child(1), .scanner-table td:nth-child(1) { width: 9.5%; min-width: 118px; }
+  .scanner-table th:nth-child(2), .scanner-table td:nth-child(2) { width: 17.5%; }
+  .scanner-table th:nth-child(3), .scanner-table td:nth-child(3), .scanner-table th:nth-child(4), .scanner-table td:nth-child(4) { width: 9%; }
+  .scanner-table th:nth-child(5), .scanner-table td:nth-child(5) { width: 11%; }
+  .scanner-table th:nth-child(6), .scanner-table td:nth-child(6) { width: 13%; }
+  .scanner-table th:nth-child(7), .scanner-table td:nth-child(7) { width: 7%; }
+  .scanner-table th:nth-child(8), .scanner-table td:nth-child(8) { width: 12%; }
+  .scanner-table th:nth-child(9), .scanner-table td:nth-child(9) { width: 12%; text-align: right; }
+  /* The sort arrow must not take layout space, or right-aligned labels drift away from their numbers. */
+  .scanner-sort-button::after { position: absolute; width: auto; }
+  .scanner-table th:nth-child(n+3) .scanner-sort-button::after { right: 100%; margin-right: 3px; }
+  .scanner-table th:nth-child(-n+2) .scanner-sort-button::after { left: 100%; margin-left: 3px; }
+}
