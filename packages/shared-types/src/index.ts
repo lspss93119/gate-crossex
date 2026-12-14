@@ -526,6 +526,43 @@ export const LegGuardGroupMutationResponseSchema = z.object({ group: HedgeGroupS
 export const LegGuardUnbindResponseSchema = z.object({ ok: z.literal(true), csrfToken: z.string().min(20) });
 export const LegGuardSettingsMutationResponseSchema = z.object({ settings: LegGuardSettingsSchema, csrfToken: z.string().min(20) });
 
+export const NotificationTypeSchema = z.enum(['leg_guard', 'fills_strategy', 'funding_flip', 'scanner_hit', 'exit_rule']);
+export type NotificationType = z.infer<typeof NotificationTypeSchema>;
+export const NotificationSettingsSchema = z.object({
+  enabled: z.boolean(),
+  chatId: z.string().trim().min(1).max(100).refine((value) => [...value].every((character) => {
+    const code = character.charCodeAt(0);
+    return code >= 32 && code !== 127;
+  }), 'chatId contains control characters').nullable(),
+  legGuard: z.boolean(),
+  fillsStrategy: z.boolean(),
+  fundingFlip: z.boolean(),
+  scannerHit: z.boolean(),
+  exitRule: z.boolean(),
+  dedupeMinutes: z.number().int().min(0),
+  fundingFlipCount: z.number().int().min(1).max(1000),
+});
+export type NotificationSettings = z.infer<typeof NotificationSettingsSchema>;
+export const NotificationSettingsInputSchema = NotificationSettingsSchema.extend({ csrfToken: z.string().min(20).max(200) });
+export const NotificationResponseSchema = z.object({
+  settings: NotificationSettingsSchema,
+  tokenConfigured: z.boolean(),
+  csrfToken: z.string().min(20),
+});
+export type NotificationResponse = z.infer<typeof NotificationResponseSchema>;
+export const NotificationMutationResponseSchema = z.object({
+  settings: NotificationSettingsSchema,
+  tokenConfigured: z.boolean(),
+  csrfToken: z.string().min(20),
+});
+export const NotificationTokenMutationResponseSchema = z.object({
+  tokenConfigured: z.boolean(),
+  csrfToken: z.string().min(20),
+});
+export const NotificationTestResponseSchema = z.object({ ok: z.boolean(), error: z.string().optional(), csrfToken: z.string().min(20) });
+export const TelegramBotTokenSchema = z.string().trim().regex(/^\d{6,12}:[A-Za-z0-9_-]{10,256}$/);
+export const NotificationTokenInputSchema = z.object({ csrfToken: z.string().min(20).max(200), token: TelegramBotTokenSchema });
+
 export const ReconciliationReportListSchema = z.object({
   reports: z.array(ReconciliationReportSchema),
 });

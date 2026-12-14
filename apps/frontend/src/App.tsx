@@ -16,6 +16,8 @@ import {
   type LiveMarket,
   type MarketCatalogAsset,
   type MarketSnapshot,
+  type NotificationResponse,
+  type NotificationSettings,
   type OrderBookSnapshot,
   type PrivateStreamStatus,
   type PublicTrade,
@@ -519,6 +521,11 @@ function App() {
   const [catalog, setCatalog] = useState<MarketCatalogAsset[] | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [telegram, setTelegram] = useState<NotificationResponse | null>(null);
+  const [telegramDraft, setTelegramDraft] = useState<NotificationSettings | null>(null);
+  const [telegramTokenDraft, setTelegramTokenDraft] = useState('');
+  const [telegramBusy, setTelegramBusy] = useState(false);
+  const [telegramFeedback, setTelegramFeedback] = useState<string | null>(null);
   const [notificationsSeenAt, setNotificationsSeenAt] = useState(() => window.localStorage.getItem('crossex-notifications-seen') ?? new Date(0).toISOString());
   const [favorites, setFavorites] = useState<string[]>(() => parseStoredFavorites(window.localStorage.getItem('crossex-favorites')));
   const [confirmOrders, setConfirmOrders] = useState(() => window.localStorage.getItem('crossex-confirm-orders') !== 'off');
@@ -622,6 +629,13 @@ function App() {
       if (seenAt) setNotificationsSeenAt((current) => seenAt > current ? seenAt : current);
     }).catch(() => undefined).finally(() => { preferencesReadyRef.current = true; });
   }, []);
+
+  useEffect(() => {
+    void api.notifications().then((response) => {
+      setTelegram(response);
+      setTelegramDraft(response.settings);
+    }).catch(reportBackendConnectivityError);
+  }, [reportBackendConnectivityError]);
 
   const selectAsset = useCallback((asset: string) => {
     setSelectedAsset(asset);
@@ -1233,6 +1247,89 @@ function App() {
     }
   }, [applyAccountConnection, reportBackendConnectivityError]);
 
+  const refreshTelegramAfterMutationError = useCallback((error: unknown) => {
+    reportBackendConnectivityError(error);
+    const csrfToken = error instanceof ApiError && typeof error.details?.csrfToken === 'string'
+      ? error.details.csrfToken
+      : null;
+    if (csrfToken) {
+      setTelegram((current) => current ? { ...current, csrfToken } : current);
+      return;
+    }
+    void api.notifications().then((response) => {
+      setTelegram(response);
+      setTelegramDraft(response.settings);
+    }).catch(() => undefined);
+  }, [reportBackendConnectivityError]);
+
+  const saveTelegramSettings = useCallback(async () => {
+    if (!telegram || !telegramDraft) return;
+    setTelegramBusy(true);
+    setTelegramFeedback(null);
+    try {
+      const response = await api.updateNotificationSettings(telegramDraft, telegram.csrfToken);
+      setTelegram(response);
+      setTelegramDraft(response.settings);
+      setTelegramFeedback('Telegram settings saved.');
+    } catch (error) {
+      refreshTelegramAfterMutationError(error);
+      setTelegramFeedback('Unable to save Telegram settings.');
+    } finally {
+      setTelegramBusy(false);
+    }
+  }, [refreshTelegramAfterMutationError, telegram, telegramDraft]);
+
+  const saveTelegramToken = useCallback(async () => {
+    if (!telegram || !telegramTokenDraft.trim()) return;
+    setTelegramBusy(true);
+    setTelegramFeedback(null);
+    try {
+      const response = await api.setTelegramToken(telegramTokenDraft.trim(), telegram.csrfToken);
+      setTelegram((current) => current ? { ...current, tokenConfigured: response.tokenConfigured, csrfToken: response.csrfToken } : current);
+      setTelegramTokenDraft('');
+      setTelegramFeedback('Telegram token saved.');
+    } catch (error) {
+      refreshTelegramAfterMutationError(error);
+      setTelegramFeedback(error instanceof ApiError && error.code === 'telegram_token_keychain_required'
+        ? 'Telegram token requires OS keychain; no token was stored.'
+        : 'Unable to save Telegram token.');
+    } finally {
+      setTelegramBusy(false);
+    }
+  }, [refreshTelegramAfterMutationError, telegram, telegramTokenDraft]);
+
+  const removeTelegramToken = useCallback(async () => {
+    if (!telegram) return;
+    setTelegramBusy(true);
+    setTelegramFeedback(null);
+    try {
+      const response = await api.deleteTelegramToken(telegram.csrfToken);
+      setTelegram((current) => current ? { ...current, tokenConfigured: response.tokenConfigured, csrfToken: response.csrfToken } : current);
+      setTelegramFeedback('Telegram token removed.');
+    } catch (error) {
+      refreshTelegramAfterMutationError(error);
+      setTelegramFeedback('Unable to remove Telegram token.');
+    } finally {
+      setTelegramBusy(false);
+    }
+  }, [refreshTelegramAfterMutationError, telegram]);
+
+  const sendTelegramTest = useCallback(async () => {
+    if (!telegram) return;
+    setTelegramBusy(true);
+    setTelegramFeedback(null);
+    try {
+      const response = await api.testNotification(telegram.csrfToken);
+      setTelegram((current) => current ? { ...current, csrfToken: response.csrfToken } : current);
+      setTelegramFeedback(response.ok ? 'Telegram test message sent.' : response.error ?? 'Telegram test failed.');
+    } catch (error) {
+      refreshTelegramAfterMutationError(error);
+      setTelegramFeedback('Telegram test failed.');
+    } finally {
+      setTelegramBusy(false);
+    }
+  }, [refreshTelegramAfterMutationError, telegram]);
+
   useEffect(() => {
     if (tradingMode !== 'unset' && !modeDialogOpen) return;
     setStrategyMenuAt(null);
@@ -1364,6 +1461,32 @@ function App() {
                 <i />
               </label>
             </div>
+            <p className="settings-section">{t('Telegram notifications')}</p>
+            {telegramDraft && <>
+              <div className="settings-account">
+                <small>{t('Optional alerts sent through the Telegram Bot API.')}</small>
+                <small>{t('Get a bot token from @BotFather, then send /start to the bot and use the chat ID from Telegram.')}</small>
+              </div>
+              <div className="settings-row settings-row-stack">
+                <label><strong>{t('Bot token')}</strong><input type="password" value={telegramTokenDraft} placeholder={telegram?.tokenConfigured ? t('Configured; enter a new token to replace it') : t('Write-only token')} onChange={(event) => setTelegramTokenDraft(event.target.value)} autoComplete="new-password" /></label>
+                <button className="settings-link" disabled={telegramBusy || !telegramTokenDraft.trim()} onClick={() => void saveTelegramToken()}>{t('Save token')}<span>›</span></button>
+                {telegram?.tokenConfigured && <button className="settings-link" disabled={telegramBusy} onClick={() => void removeTelegramToken()}>{t('Remove token')}<span>›</span></button>}
+              </div>
+              <div className="settings-row settings-row-stack">
+                <label><strong>{t('Chat ID')}</strong><input value={telegramDraft.chatId ?? ''} placeholder={t('Telegram chat ID')} onChange={(event) => setTelegramDraft({ ...telegramDraft, chatId: event.target.value || null })} /></label>
+                <div className="settings-row"><div><strong>{t('Enable Telegram notifications')}</strong><small>{t('Notifications are off by default.')}</small></div><label className="preference-switch"><input type="checkbox" checked={telegramDraft.enabled} onChange={(event) => setTelegramDraft({ ...telegramDraft, enabled: event.target.checked })} aria-label={t('Enable Telegram notifications')} /><i /></label></div>
+              </div>
+              {([
+                ['legGuard', 'Leg-guard alerts', 'Single-leg, auto-flatten, recovery and ADL alerts.'],
+                ['fillsStrategy', 'Fills and strategy alerts', 'Finished, failed, paused strategies and manual fills.'],
+                ['fundingFlip', 'Funding flip alerts', 'A negative net funding flip after consecutive settlements.'],
+                ['scannerHit', 'Scanner hits', 'Reserved for a later stage.', true],
+                ['exitRule', 'Exit rules', 'Reserved for a later stage.', true],
+              ] as const).map(([key, label, description, disabled]) => <div className="settings-row" key={key}><div><strong>{t(label)}</strong><small>{t(description)}{disabled ? ` · ${t('Available in a later stage')}` : ''}</small></div><label className="preference-switch"><input type="checkbox" disabled={disabled} checked={telegramDraft[key]} onChange={(event) => setTelegramDraft({ ...telegramDraft, [key]: event.target.checked })} aria-label={t(label)} /><i /></label></div>)}
+              <div className="settings-row settings-row-stack"><label><strong>{t('Dedupe minutes')}</strong><input type="number" min="0" max="1440" value={telegramDraft.dedupeMinutes} onChange={(event) => setTelegramDraft({ ...telegramDraft, dedupeMinutes: Number(event.target.value) })} /></label><label><strong>{t('Funding flip count N')}</strong><input type="number" min="1" max="100" value={telegramDraft.fundingFlipCount} onChange={(event) => setTelegramDraft({ ...telegramDraft, fundingFlipCount: Number(event.target.value) })} /></label></div>
+              <div className="settings-row"><button className="settings-link" disabled={telegramBusy} onClick={() => void saveTelegramSettings()}>{t('Save notification settings')}<span>›</span></button><button className="settings-link" disabled={telegramBusy} onClick={() => void sendTelegramTest()}>{t('Send test message')}<span>›</span></button></div>
+              {telegramFeedback && <small className="settings-feedback">{t(telegramFeedback)}</small>}
+            </>}
             <p className="settings-section">{t('Display')}</p>
             <div className="settings-row">
               <strong>{t('Language')}</strong>

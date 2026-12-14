@@ -20,6 +20,8 @@ import {
   CrossExTransferRequestSchema,
   HedgeGroupDirectionSchema,
   LegGuardSettingsSchema,
+  NotificationSettingsInputSchema,
+  NotificationTokenInputSchema,
   canonicalizeCrossExTransfer,
   crossExTransferRouteError,
   UserPreferencesSchema,
@@ -79,13 +81,23 @@ import { TradingRuntime, TradingRuntimeError, unresolvedOrderDetails } from './t
 import { CrossExPrivateStream } from './private-stream.js';
 import { LivePortfolioStore, type LivePortfolioSnapshot } from './live-portfolio.js';
 import { LegGuardService } from './leg-guard.js';
+import { NotificationService, TELEGRAM_CREDENTIAL_PROFILE, TelegramTokenStorageError } from './notifications.js';
+import {
+  buildAdlWarningMessage,
+  buildLegGuardFlattenMessage,
+  buildLegGuardRecoveryMessage,
+  buildLegGuardSingleMessage,
+  buildManualFillMessage,
+  buildStrategyMessage,
+  isTransientLegGuardReason,
+} from './notification-messages.js';
 import { readDatabaseStatus } from './database.js';
 import { runDatabaseMaintenance } from './database-maintenance.js';
 import {
   addAuditEvent,
   deleteCredentialMetadata,
   getCredentialMetadata,
-  listCredentialMetadata,
+  listCredentialMetadata as listCredentialMetadataRaw,
   readActiveCredentialProfile,
   readInstrumentCatalog,
   readLatestPortfolioSnapshot,
@@ -202,6 +214,13 @@ function credentialPageMessage(language: SecureCredentialLanguage, english: stri
   return language === 'zh' ? chinese : english;
 }
 
+function listGateCredentialMetadata(database: Database.Database) {
+  return listCredentialMetadataRaw(database).filter((profile) => profile.id !== TELEGRAM_CREDENTIAL_PROFILE);
+}
+
+// Keep Telegram's separate vault entry out of every Gate account/profile surface.
+const listCredentialMetadata = listGateCredentialMetadata;
+
 const DeleteCredentialFormSchema = CredentialContextSchema.extend({
   csrfToken: z.string().min(20).max(200),
 });
@@ -233,6 +252,10 @@ export interface BuildAppOptions {
   borosStrategyFetcher?: () => Promise<unknown>;
   /** Test seam for the public Boros market fee configuration endpoint. */
   borosMarketFeeFetcher?: (marketIds: number[]) => Promise<unknown>;
+  /** Test seam for Telegram HTTP; production uses the global fetch implementation. */
+  notificationFetcher?: typeof fetch;
+  /** Test-only seam; production Telegram tokens must always use the OS keychain. */
+  notificationAllowMemoryTestVault?: boolean;
   /** Engine timing overrides; tests shorten the remote-confirmation timeout. */
   strategyEngineOptions?: StrategyEngineOptions;
 }
@@ -619,6 +642,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   let triggerPortfolioRefresh: (() => void) | null = null;
   let refreshLegGuardPositions: () => Promise<PortfolioFuturesPosition[] | null> = async () => null;
   let legGuard: LegGuardService | null = null;
+  let notificationService: NotificationService | null = null;
+  const legGuardEpisodes = new Map<string, { autoFlattenPlaced: boolean }>();
+  const adlLastNotifiedRank = new Map<string, number>();
   let previousPrivateStreamState = privateStream.snapshot().state;
   let lastPushRemovalRefreshAt = 0;
   privateStream.subscribe((event) => {
@@ -874,8 +900,55 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         differencePct: event.differencePct,
         sourceStrategyId: event.sourceStrategyId,
       });
+      const group = legGuard?.getGroup(event.groupId);
+      if (event.status === 'single_leg') {
+        const episode = legGuardEpisodes.get(event.groupId) ?? { autoFlattenPlaced: false };
+        legGuardEpisodes.set(event.groupId, episode);
+        if (isTransientLegGuardReason(event.reason)) return;
+        notificationService?.notify(
+          'leg_guard',
+          `${event.groupId}:single_leg:${event.reason ?? 'unknown'}`,
+          buildLegGuardSingleMessage({
+            group, asset: event.asset, leftQuantity: event.leftQuantity, rightQuantity: event.rightQuantity,
+            reason: event.reason, autoFlattenEnabled: group?.autoFlattenEnabled,
+          }),
+        );
+      } else if (event.status === 'normal' && legGuardEpisodes.has(event.groupId)) {
+        const episode = legGuardEpisodes.get(event.groupId)!;
+        legGuardEpisodes.delete(event.groupId);
+        notificationService?.notify('leg_guard', `${event.groupId}:recovered`, buildLegGuardRecoveryMessage({
+          group, asset: event.asset, leftQuantity: event.leftQuantity, rightQuantity: event.rightQuantity,
+          autoFlattenPlaced: episode.autoFlattenPlaced,
+        }));
+      } else if (event.status === 'warning' && event.reason?.startsWith('ADL rank ')) {
+        const rank = Number(event.reason.match(/ADL rank (\d+)/)?.[1]);
+        const previousRank = adlLastNotifiedRank.get(event.groupId);
+        if (Number.isInteger(rank) && (previousRank === undefined || rank > previousRank)) {
+          notificationService?.notify('leg_guard', `${event.groupId}:adl:${rank}`, buildAdlWarningMessage({
+            group, asset: event.asset, leftQuantity: event.leftQuantity, rightQuantity: event.rightQuantity, reason: event.reason,
+          }), 12 * 60, { onDelivered: () => adlLastNotifiedRank.set(event.groupId, rank) });
+        }
+      }
     },
-    onAudit: (event, details) => addAuditEvent(database, event, details),
+    onAudit: (event, details) => {
+      addAuditEvent(database, event, details);
+      const groupId = typeof details.groupId === 'string' ? details.groupId : null;
+      if (!groupId || !notificationService) return;
+      const group = legGuard?.getGroup(groupId);
+      const messageInput = {
+        group, asset: group?.asset ?? String(details.asset ?? '對沖組'),
+        leftQuantity: group?.leftQuantity ?? String(details.leftQuantity ?? '0'),
+        rightQuantity: group?.rightQuantity ?? String(details.rightQuantity ?? '0'),
+      };
+      if (event === 'leg_guard_flatten_order_submitted') {
+        const episode = legGuardEpisodes.get(groupId);
+        if (episode) episode.autoFlattenPlaced = true;
+      } else if (event === 'leg_guard_flatten_failed') {
+        notificationService.notify('leg_guard', `${groupId}:flatten_failed`, buildLegGuardFlattenMessage(messageInput, 'failed'));
+      } else if (event === 'leg_guard_flatten_gave_up') {
+        notificationService.notify('leg_guard', `${groupId}:flatten_gave_up`, buildLegGuardFlattenMessage(messageInput, 'gave_up'));
+      }
+    },
   });
 
   const quiesceForCredentialMutation = async (): Promise<void> => {
@@ -931,11 +1004,43 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
                 '*.apiSecret',
                 '*.key',
                 '*.secret',
+                'req.body.token',
+                '*.token',
                 '*.signature',
               ],
               censor: '[REDACTED]',
             },
           },
+  });
+
+  notificationService = new NotificationService(database, credentialVault, {
+    fetch: options.notificationFetcher,
+    logger: { warn: (details, message) => app.log.warn(details, message) },
+    getOpenGroups: () => legGuard?.currentGroups() ?? [],
+    allowMemoryTestVault: options.notificationAllowMemoryTestVault === true,
+  });
+  const previousStrategyNotificationState = new Map<string, string>();
+  for (const strategy of tradingRuntime.listStrategies()) previousStrategyNotificationState.set(strategy.id, strategy.status);
+  const unsubscribeNotificationRuntime = tradingRuntime.subscribe((event) => {
+    if (event.type !== 'strategy.update') return;
+    const strategy = event.payload as { id?: unknown; kind?: unknown; config?: { asset?: unknown }; status?: unknown; filledQuantity?: unknown; progress?: unknown };
+    if (typeof strategy.id !== 'string' || typeof strategy.status !== 'string') return;
+    const previous = previousStrategyNotificationState.get(strategy.id);
+    previousStrategyNotificationState.set(strategy.id, strategy.status);
+    if (previous === strategy.status || !['COMPLETED', 'FAILED', 'PAUSED'].includes(strategy.status)) return;
+    notificationService?.notify('fills_strategy', `${strategy.id}:${strategy.status}`, buildStrategyMessage({
+      kind: typeof strategy.kind === 'string' ? strategy.kind : 'position',
+      asset: typeof strategy.config?.asset === 'string' ? strategy.config.asset : '未知資產',
+      status: strategy.status,
+      progress: typeof strategy.progress === 'number' || typeof strategy.progress === 'string' ? strategy.progress : '0',
+      filledQuantity: typeof strategy.filledQuantity === 'string' ? strategy.filledQuantity : '0',
+    }));
+  });
+  const unsubscribeNotificationOrders = tradingRuntime.onOrderUpdate((order) => {
+    if (order.strategyId !== null || order.state !== 'FILLED') return;
+    notificationService?.notify('fills_strategy', `manual:${order.id}:FILLED`, buildManualFillMessage({
+      symbol: order.symbol, side: order.side, quantity: order.executedQuantity, price: order.executedAveragePrice,
+    }));
   });
 
   const maintenanceResult = runDatabaseMaintenance(database);
@@ -992,6 +1097,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   const fundingHistoryService = new FundingHistoryService(database, publicMarketGateway, {
     warn: (symbol, reason) => app.log.warn({ symbol, reason }, 'funding history fetch failed'),
   });
+  notificationService.setFundingHistoryLoader((symbols) => fundingHistoryService.loadMany(symbols, 14 * 24 * 60 * 60_000));
 
   let portfolioRefreshInFlight: { generation: number; promise: Promise<LivePortfolioSnapshot> } | null = null;
   const refreshPortfolio = (): Promise<LivePortfolioSnapshot> => {
@@ -1079,6 +1185,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
 
   let portfolioReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   let databaseMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  let notificationFundingTimer: ReturnType<typeof setInterval> | null = null;
   const schedulePortfolioReconciliation = () => {
     if (!options.startMarketStream) return;
     const interval = Math.round(5 * 60_000 * (0.9 + Math.random() * 0.2));
@@ -1105,6 +1212,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       }
     }, 24 * 60 * 60_000);
     databaseMaintenanceTimer.unref?.();
+    void notificationService.evaluateFundingFlips();
+    notificationFundingTimer = setInterval(() => { void notificationService?.evaluateFundingFlips(); }, 15 * 60_000);
+    notificationFundingTimer.unref?.();
     schedulePortfolioReconciliation();
     // Bootstrap once per backend process. Concurrent UI tabs and a private-stream ready event
     // join the same single-flight request instead of multiplying five authenticated REST reads.
@@ -1115,6 +1225,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     await strategyEngine.stop();
     if (portfolioReconcileTimer) clearTimeout(portfolioReconcileTimer);
     if (databaseMaintenanceTimer) clearInterval(databaseMaintenanceTimer);
+    if (notificationFundingTimer) clearInterval(notificationFundingTimer);
+    notificationService?.stop();
+    unsubscribeNotificationRuntime();
+    unsubscribeNotificationOrders();
     livePortfolio.stop();
     marketHub.stop();
     privateStream.stop();
@@ -1703,6 +1817,96 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     const saved = legGuard!.updateSettings(settings);
     addAuditEvent(database, 'leg_guard_settings_changed', settings);
     return { settings: saved, csrfToken: csrfTokens.issue() };
+  });
+
+  app.get('/api/notifications', async () => await notificationService!.response(csrfTokens.issue()));
+  const notificationMutationError = (reply: FastifyReply, statusCode: number, error: string) => (
+    reply.code(statusCode).send({ error, csrfToken: csrfTokens.issue() })
+  );
+
+  app.patch('/api/notifications/settings', {
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'update-notification-settings') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const parsed = NotificationSettingsInputSchema.safeParse(request.body);
+    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    const settings = {
+      enabled: parsed.data.enabled,
+      chatId: parsed.data.chatId,
+      legGuard: parsed.data.legGuard,
+      fillsStrategy: parsed.data.fillsStrategy,
+      fundingFlip: parsed.data.fundingFlip,
+      scannerHit: parsed.data.scannerHit,
+      exitRule: parsed.data.exitRule,
+      dedupeMinutes: parsed.data.dedupeMinutes,
+      fundingFlipCount: parsed.data.fundingFlipCount,
+    };
+    try {
+      const saved = notificationService!.updateSettings(settings);
+      addAuditEvent(database, 'notification_settings_changed', settings);
+      return await notificationService!.response(csrfTokens.issue()).then((response) => ({ ...response, settings: saved }));
+    } catch {
+      return notificationMutationError(reply, 500, 'notification_settings_update_failed');
+    }
+  });
+
+  app.put('/api/notifications/telegram-token', {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'set-telegram-token') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const parsed = NotificationTokenInputSchema.safeParse(request.body);
+    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    try {
+      await notificationService!.setToken(parsed.data.token);
+      addAuditEvent(database, 'telegram_token_configured', { configured: true });
+      return { tokenConfigured: true, csrfToken: csrfTokens.issue() };
+    } catch (error) {
+      const code = error instanceof TelegramTokenStorageError
+        ? error.code
+        : error instanceof Error && error.message === 'invalid_telegram_bot_token'
+          ? error.message
+          : 'telegram_token_store_failed';
+      request.log.warn({ reason: code }, 'Telegram token storage failed');
+      return notificationMutationError(reply, code === 'telegram_token_keychain_required' ? 409 : 400, code);
+    }
+  });
+
+  app.delete('/api/notifications/telegram-token', {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'delete-telegram-token') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const parsed = z.object({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
+    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    try {
+      await notificationService!.deleteToken();
+      addAuditEvent(database, 'telegram_token_deleted', { configured: false });
+      return { tokenConfigured: false, csrfToken: csrfTokens.issue() };
+    } catch {
+      return notificationMutationError(reply, 500, 'telegram_token_delete_failed');
+    }
+  });
+
+  app.post('/api/notifications/test', {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'test-notification') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const parsed = z.object({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
+    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    try {
+      const result = await notificationService!.sendTest();
+      addAuditEvent(database, 'notification_test_requested', { ok: result.ok, error: result.error ?? null });
+      return { ...result, csrfToken: csrfTokens.issue() };
+    } catch {
+      return notificationMutationError(reply, 500, 'notification_test_failed');
+    }
   });
 
   app.post('/api/strategies', {
