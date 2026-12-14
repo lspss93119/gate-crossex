@@ -526,7 +526,7 @@ describe('local backend', () => {
       authenticatedTradingEnabled: false,
       tradingMode: 'unset',
       mode: 'live',
-      database: { migrationCount: 20, currentMigration: '0020_strategy_account_backfill.sql' },
+      database: { migrationCount: 21, currentMigration: '0021_leg_guard.sql' },
       security: {
         credentialStorage: 'memory_test_only',
         credentialEntryPath: '/secure/credentials',

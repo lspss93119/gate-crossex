@@ -25,7 +25,9 @@ const CURRENT_SCHEMA_TABLES = [
   'execution_strategy_logs',
   'funding_history_coverage',
   'funding_rate_history',
+  'hedge_groups',
   'hyperliquid_perp_metadata',
+  'leg_guard_settings',
   'schema_migrations',
 ] as const;
 

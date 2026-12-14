@@ -458,6 +458,15 @@ describe('private event ingestion guards', () => {
     expect(gateway.queriedOrderIds).toContain('remote-1');
   });
 
+  it('returns the latest non-terminal order when terminal confirmation times out', async () => {
+    const { runtime } = await createHarness();
+    const order = await runtime.createOrder(marketOrderInput);
+    await expect(runtime.awaitTerminalOrder(order.id, 20, 5)).resolves.toMatchObject({
+      id: order.id,
+      state: 'NEW',
+    });
+  });
+
   it('never regresses a terminal order on replayed pushes and keeps executed quantity monotonic', async () => {
     const { runtime } = await createHarness();
     const order = await runtime.createOrder(marketOrderInput);

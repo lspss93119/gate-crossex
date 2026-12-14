@@ -14,6 +14,10 @@ import {
   FundingHistorySeriesResponseSchema,
   FundingOverviewResponseSchema,
   InstrumentsResponseSchema,
+  LegGuardGroupMutationResponseSchema,
+  LegGuardResponseSchema,
+  LegGuardSettingsMutationResponseSchema,
+  LegGuardUnbindResponseSchema,
   LeverageResponseSchema,
   LeverageUpdateResponseSchema,
   MarketCatalogResponseSchema,
@@ -60,6 +64,9 @@ import {
   type FundingOverviewResponse,
   type FundingOverviewVenueEntry,
   type LiveBalance,
+  type HedgeGroup,
+  type LegGuardResponse,
+  type LegGuardSettings,
   type LiveMarket,
   type MarketCatalogAsset,
   type MarketCatalogResponse,
@@ -115,6 +122,9 @@ export type {
   FundingOverviewResponse,
   FundingOverviewVenueEntry,
   LiveBalance,
+  HedgeGroup,
+  LegGuardResponse,
+  LegGuardSettings,
   LiveMarket,
   MarketCatalogAsset,
   MarketCatalogResponse,
@@ -426,6 +436,23 @@ export const api = {
   savePreferences: (preferences: UserPreferences) => request(UserPreferencesResponseSchema, '/api/preferences', {
     method: 'PUT',
     body: JSON.stringify(preferences),
+  }),
+  legGuard: () => request(LegGuardResponseSchema, '/api/leg-guard'),
+  bindLegGuardGroup: (body: {
+    csrfToken: string; asset: string; leftSymbol: string; rightSymbol: string;
+    leftDirection: 'LONG' | 'SHORT'; rightDirection: 'LONG' | 'SHORT';
+    leftTargetQuantity: string; rightTargetQuantity: string;
+  }) => request(LegGuardGroupMutationResponseSchema, '/api/leg-guard/groups', {
+    method: 'POST', headers: { 'x-gct-trading-intent': 'bind-hedge-group' }, body: JSON.stringify(body),
+  }),
+  unbindLegGuardGroup: (id: string, csrfToken: string) => request(LegGuardUnbindResponseSchema, `/api/leg-guard/groups/${encodeURIComponent(id)}`, {
+    method: 'DELETE', headers: { 'x-gct-trading-intent': 'unbind-hedge-group' }, body: JSON.stringify({ csrfToken }),
+  }),
+  setLegGuardAutoFlatten: (id: string, enabled: boolean, csrfToken: string) => request(LegGuardGroupMutationResponseSchema, `/api/leg-guard/groups/${encodeURIComponent(id)}/auto-flatten`, {
+    method: 'PATCH', headers: { 'x-gct-trading-intent': 'set-leg-guard-auto-flatten' }, body: JSON.stringify({ enabled, csrfToken }),
+  }),
+  updateLegGuardSettings: (settings: LegGuardSettings, csrfToken: string) => request(LegGuardSettingsMutationResponseSchema, '/api/leg-guard/settings', {
+    method: 'PATCH', headers: { 'x-gct-trading-intent': 'update-leg-guard-settings' }, body: JSON.stringify({ ...settings, csrfToken }),
   }),
 };
 
