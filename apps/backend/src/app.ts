@@ -1972,6 +1972,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     const unsubscribeRuntime = tradingRuntime.subscribe(safeSend);
     const unsubscribePortfolio = livePortfolio.subscribe(safeSend);
     const unsubscribeLegGuard = legGuard?.subscribe((group) => safeSend({ type: 'leg-guard.update', payload: group }));
+    const unsubscribeLegGuardRemoved = legGuard?.subscribeRemoved((id) => safeSend({ type: 'leg-guard.removed', payload: { id } }));
     const unsubscribeMode = tradingSession.subscribe(safeSend);
     const statusHeartbeat = setInterval(() => {
       safeSend({ type: 'market.status', payload: {
@@ -2064,6 +2065,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       unsubscribeRuntime();
       unsubscribePortfolio();
       unsubscribeLegGuard?.();
+      unsubscribeLegGuardRemoved?.();
       unsubscribeMode();
     });
   });

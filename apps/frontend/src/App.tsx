@@ -823,6 +823,7 @@ function App() {
           ? current.map((group) => group.id === message.payload.id ? message.payload : group)
           : [...current, message.payload];
       });
+      if (message.type === 'leg-guard.removed') setLegGuardGroups((current) => current.filter((group) => group.id !== message.payload.id));
       if (message.type === 'private-stream.status') setAccountStream(message.payload);
       if (message.type === 'strategy.snapshot') setStrategies(message.payload.strategies);
       if (message.type === 'strategy.update') setStrategies((current) => {

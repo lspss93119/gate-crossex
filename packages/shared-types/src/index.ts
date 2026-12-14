@@ -1067,6 +1067,7 @@ export const TerminalStreamMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('balance.update'), payload: LiveBalanceSchema }),
   z.object({ type: z.literal('mode.update'), payload: z.object({ mode: TradingModeSchema }) }),
   z.object({ type: z.literal('leg-guard.update'), payload: HedgeGroupSchema }),
+  z.object({ type: z.literal('leg-guard.removed'), payload: z.object({ id: z.string() }) }),
 ]);
 export type TerminalStreamMessage = z.infer<typeof TerminalStreamMessageSchema>;
 

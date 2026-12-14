@@ -301,6 +301,7 @@ function delay(milliseconds: number): Promise<void> {
 export class LegGuardService {
   private readonly now: () => number;
   private readonly listeners = new Set<(group: HedgeGroup) => void>();
+  private readonly removedListeners = new Set<(id: string) => void>();
   private readonly latestEvaluation = new Map<string, HedgeGroup>();
   private lastConfirmationRequestAt = Number.NEGATIVE_INFINITY;
   /** Confirmed single legs (REST, LIQ/ADL event, or REST timeout); a later push must not downgrade them. */
@@ -321,6 +322,12 @@ export class LegGuardService {
   constructor(private readonly database: Database.Database, options: LegGuardServiceOptions = {}) {
     this.options = options;
     this.now = options.now ?? Date.now;
+  }
+
+  /** Notified after a group is unbound, so clients drop it instead of keeping a stale copy. */
+  subscribeRemoved(listener: (id: string) => void): () => void {
+    this.removedListeners.add(listener);
+    return () => this.removedListeners.delete(listener);
   }
 
   subscribe(listener: (group: HedgeGroup) => void): () => void {
@@ -428,6 +435,10 @@ export class LegGuardService {
     this.lastAlertStatus.delete(id);
     this.flattening.delete(id);
     this.flattenGaveUp.delete(id);
+    this.latestEvaluation.delete(id);
+    for (const listener of [...this.removedListeners]) {
+      try { listener(id); } catch { /* isolated */ }
+    }
   }
 
   setAutoFlatten(id: string, enabled: boolean): HedgeGroup {

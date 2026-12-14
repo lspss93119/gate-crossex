@@ -310,6 +310,16 @@ describe('leg guard detection', () => {
     }
   });
 
+  it('tells clients when a group is unbound so they drop their copy', () => {
+    const { service } = liveService();
+    const removed: string[] = [];
+    service.subscribeRemoved((id) => removed.push(id));
+    const group = bind(service);
+    service.unbindGroup(group.id);
+    expect(removed).toEqual([group.id]);
+    expect(service.currentGroups()).toEqual([]);
+  });
+
   it('does not evaluate a disconnected websocket snapshot but evaluates a complete REST snapshot', () => {
     const alerts: string[] = [];
     const { service } = liveService({ onLegAlert: (event) => alerts.push(event.reason ?? '') });
