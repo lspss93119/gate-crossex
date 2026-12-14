@@ -80,6 +80,8 @@ export const CrossExInstrumentSchema = z.object({
   exchangeType: z.string(),
   businessType: z.string(),
   state: z.string(),
+  /** Gate's catalog flag: false means the contract is isolated-only and cannot be paired. */
+  supportCross: z.boolean().optional(),
   minSize: z.string(),
   minNotional: z.string().nullable(),
   lotSize: z.string(),
@@ -93,6 +95,86 @@ export const CrossExInstrumentSchema = z.object({
   delistTime: z.string(),
 });
 export type CrossExInstrument = z.infer<typeof CrossExInstrumentSchema>;
+
+export const ScannerVerdictSchema = z.enum(['可开', '等价差', '观察', '不列']);
+export type ScannerVerdict = z.infer<typeof ScannerVerdictSchema>;
+
+export const ScannerSettingsSchema = z.strictObject({
+  minOpenInterestUsd: z.number().finite().min(0).max(1_000_000_000),
+  sustainDelta7d24h: z.number().finite().min(0).max(1),
+  sustainNetPer8h: z.number().finite().min(0).max(1),
+  sustainHours: z.number().int().min(8).max(168),
+  // FundingHistoryService keeps scanner history requests within 45 days, so the scanner's
+  // required window plus its two-day fetch slack must remain representable.
+  requiredDataDays: z.number().int().min(30).max(43),
+  entry24h: z.number().finite().min(0).max(1),
+  max24h: z.number().finite().min(0).max(10),
+  max7d: z.number().finite().min(0).max(10),
+  minPositiveRatio7d: z.number().finite().min(0).max(1),
+  maxPriceRange7d: z.number().finite().min(0).max(100),
+  continuationFactor: z.number().finite().min(0).max(1),
+  roundTripCost: z.number().finite().min(0).max(1),
+  minEstimatedNet: z.number().finite().min(-1).max(10),
+  refreshHours: z.number().int().min(1).max(168),
+  showExcluded: z.boolean(),
+});
+export type ScannerSettings = z.infer<typeof ScannerSettingsSchema>;
+
+export const ScannerCheckSchema = z.object({
+  every24hPositive: z.boolean(),
+  sustained: z.boolean(),
+  spreadAtMean: z.boolean(),
+  notExtreme: z.boolean(),
+  mostlyPositive: z.boolean(),
+});
+export type ScannerCheck = z.infer<typeof ScannerCheckSchema>;
+
+export const ScannerResultSchema = z.object({
+  pairKey: z.string(), asset: z.string(), shortVenue: z.string(), longVenue: z.string(),
+  shortSymbol: z.string(), longSymbol: z.string(), makerVenue: z.string(),
+  shortOpenInterestUsd: z.number().nonnegative(), longOpenInterestUsd: z.number().nonnegative(),
+  realized24h: z.number(), realized7d: z.number(), currentSpread: z.number(), meanSpread7d: z.number(),
+  targetSpread: z.number().nullable(), currentNetPer8h: z.number(), averageNetPer8h: z.number(),
+  checks: ScannerCheckSchema, score: z.number().int().min(0).max(5), cooling: z.boolean(),
+  estimatedNet7d: z.number(), verdict: ScannerVerdictSchema, excludedReason: z.string().nullable(),
+  sortedValue: z.number(),
+});
+export type ScannerResult = z.infer<typeof ScannerResultSchema>;
+
+export const ScannerProgressSchema = z.object({
+  status: z.enum(['idle', 'running', 'completed', 'error']),
+  runId: z.string().nullable(), completed: z.number().int().nonnegative(), total: z.number().int().nonnegative(),
+  phase: z.string(), error: z.string().nullable(),
+});
+export type ScannerProgress = z.infer<typeof ScannerProgressSchema>;
+
+export const ScannerOpenInterestCoverageSchema = z.object({
+  venue: z.string(), covered: z.number().int().nonnegative(), total: z.number().int().nonnegative(),
+});
+export type ScannerOpenInterestCoverage = z.infer<typeof ScannerOpenInterestCoverageSchema>;
+
+export const ScannerDiagnosticsSchema = z.object({
+  evaluatedPairs: z.number().int().nonnegative(),
+  outcomes: z.object({ open: z.number().int().nonnegative(), spread: z.number().int().nonnegative(), watch: z.number().int().nonnegative(), hidden: z.number().int().nonnegative() }),
+  exclusions: z.object({
+    belowEntryGate: z.number().int().nonnegative(),
+    insufficientHistory: z.number().int().nonnegative(),
+    dataGap: z.number().int().nonnegative(),
+    priceRange: z.number().int().nonnegative(),
+    missingPrice: z.number().int().nonnegative(),
+    missingOi: z.number().int().nonnegative(),
+  }),
+});
+export type ScannerDiagnostics = z.infer<typeof ScannerDiagnosticsSchema>;
+
+export const ScannerResponseSchema = z.object({
+  results: z.array(ScannerResultSchema), progress: ScannerProgressSchema,
+  settings: ScannerSettingsSchema, lastRunAt: z.string().nullable(), nextRunAt: z.string().nullable(),
+  openInterestCoverage: z.array(ScannerOpenInterestCoverageSchema),
+  diagnostics: ScannerDiagnosticsSchema,
+  csrfToken: z.string().min(20),
+});
+export type ScannerResponse = z.infer<typeof ScannerResponseSchema>;
 
 export interface MarketAssetAlias {
   venue: string;

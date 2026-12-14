@@ -22,6 +22,7 @@ import {
   LegGuardSettingsSchema,
   NotificationSettingsInputSchema,
   NotificationTokenInputSchema,
+  ScannerSettingsSchema,
   canonicalizeCrossExTransfer,
   crossExTransferRouteError,
   UserPreferencesSchema,
@@ -57,6 +58,7 @@ import type {
   ReadOnlyAccountSummary,
   SystemDiscovery,
   VenueFeeRatesResponse,
+  ScannerResponse,
 } from '@gate-crossex/shared-types';
 import type { BackendConfig } from './config.js';
 import { CredentialOperationBusyError, CredentialOperationGate } from './credential-operation-gate.js';
@@ -73,6 +75,7 @@ import { GateApiError, type GateCrossExAccount, type GateCrossExPortfolio, type 
 import { CandleStore } from './candle-store.js';
 import { FundingHistoryService } from './funding-history.js';
 import { FundingOverviewService } from './funding-overview.js';
+import { ScannerService, type ScannerOpenInterestSnapshot } from './scanner-service.js';
 import { canonicalMarketAsset } from './market-asset-aliases.js';
 import { CrossExMarketHub, CANDLE_INTERVALS, type MarketDefinition, type MarketHubMessage } from './market-hub.js';
 import { StrategyEngine, StrategyEngineError, type StrategyEngineOptions } from './strategy-engine.js';
@@ -90,6 +93,7 @@ import {
   buildManualFillMessage,
   buildStrategyMessage,
   isTransientLegGuardReason,
+  buildScannerHitMessage,
 } from './notification-messages.js';
 import { readDatabaseStatus } from './database.js';
 import { runDatabaseMaintenance } from './database-maintenance.js';
@@ -134,10 +138,13 @@ const PUBLIC_SNAPSHOT_FRESH_MS = 4_000;
 const BOROS_STRATEGIES_URL = 'https://api-boros.pendle.finance/apis/v1/strategies';
 const BOROS_MARKETS_URL = 'https://api-boros.pendle.finance/apis/v1/markets/by-ids';
 const BOROS_STRATEGIES_CACHE_MS = 30_000;
+const DAY_MS = 24 * 60 * 60_000;
+const SCANNER_OI_CACHE_MS = 60 * 60_000;
+const SCANNER_OI_REQUEST_SPACING_MS = 100;
 
 const CATALOG_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'KRAKEN', 'HYPERLIQUID', 'DERIBIT', 'LIGHTER'] as const;
 const QUOTE_PREFERENCE = ['USDT', 'USDC', 'USD'] as const;
-const CROSSEX_FUTURE_SYMBOL = /^(GATE|BINANCE|OKX|BYBIT|KRAKEN|HYPERLIQUID|DERIBIT|LIGHTER)_FUTURE_([A-Z0-9]+)_(USDT|USDC|USD)$/;
+const CROSSEX_FUTURE_SYMBOL = /^(GATE|BINANCE|OKX|BYBIT|KRAKEN|HYPERLIQUID|DERIBIT|LIGHTER)_FUTURE_([A-Za-z0-9:.-]+)_(USDT|USDC|USD)$/;
 const STRATEGY_ID = /^(AUTO|PAIR|PREM|CLOSE)-[A-Z0-9]{8}$/;
 const FundingHistoryRequestSchema = z.object({
   symbols: z.array(z.string().regex(CROSSEX_FUTURE_SYMBOL)).min(1).max(50),
@@ -163,7 +170,7 @@ function deriveMarketCatalog(items: CrossExInstrument[], fetchedAt: string): Der
   const assets = new Map<string, Map<string, MarketCatalogVenue>>();
   const liveSymbols = new Set<string>();
   for (const item of items) {
-    if (item.businessType !== 'FUTURE' || item.state !== 'live') continue;
+    if (item.businessType !== 'FUTURE' || item.state !== 'live' || item.supportCross === false) continue;
     const match = CROSSEX_FUTURE_SYMBOL.exec(item.symbol);
     if (!match) continue;
     const [, venue, nativeAsset, quote] = match;
@@ -365,11 +372,14 @@ function summarizeAccount(account: GateCrossExAccount, verifiedAt: string): Read
 }
 
 function normalizeInstrument(symbol: GateCrossExSymbol): CrossExInstrument {
+  const supportCross = symbol.support_cross === false || symbol.support_cross === 0 || symbol.support_cross === 'false' || symbol.support_cross === '0'
+    ? false : true;
   return {
     symbol: symbol.symbol,
     exchangeType: symbol.exchange_type,
     businessType: symbol.business_type,
     state: symbol.state,
+    supportCross,
     minSize: symbol.min_size,
     minNotional: symbol.min_notional,
     lotSize: symbol.lot_size,
@@ -643,6 +653,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   let refreshLegGuardPositions: () => Promise<PortfolioFuturesPosition[] | null> = async () => null;
   let legGuard: LegGuardService | null = null;
   let notificationService: NotificationService | null = null;
+  let scannerService: ScannerService | null = null;
   const legGuardEpisodes = new Map<string, { autoFlattenPlaced: boolean }>();
   const adlLastNotifiedRank = new Map<string, number>();
   let previousPrivateStreamState = privateStream.snapshot().state;
@@ -1081,6 +1092,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       if (!parsed.success) return reply.code(404).send({ error: 'frontend_route_not_found' });
       return sendFrontend(request, reply);
     });
+    app.get('/scanner', sendFrontend);
     app.get('/strategies/paired-position', sendFrontend);
     app.get('/strategies/price-difference', sendFrontend);
     app.get('/strategies/sk-hynix-premium', sendFrontend);
@@ -1098,6 +1110,90 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     warn: (symbol, reason) => app.log.warn({ symbol, reason }, 'funding history fetch failed'),
   });
   notificationService.setFundingHistoryLoader((symbols) => fundingHistoryService.loadMany(symbols, 14 * 24 * 60 * 60_000));
+
+  let scannerOiNextRequestAt = 0;
+  const loadScannerOpenInterest = async (catalog: { items: readonly CrossExInstrument[] }): Promise<ScannerOpenInterestSnapshot> => {
+    const derived = derivedMarketCatalog();
+    if (!derived) return { values: new Map(), coverage: [] };
+    await fundingOverviewService.ensureFresh();
+    const overview = fundingOverviewService.buildResponse(derived);
+    const values = new Map<string, number>();
+    const candidates = overview.assets.flatMap((asset) => asset.venues);
+    const readCacheStatement = database.prepare('SELECT symbol, venue, open_interest_usd, status, reason, fetched_at FROM scanner_open_interest_cache WHERE symbol = ?');
+    const readCache = (symbol: string) => readCacheStatement.get(symbol) as { symbol: string; venue: string; open_interest_usd: number | null; status: 'ok' | 'unknown'; reason: string | null; fetched_at: string } | undefined;
+    const writeCache = database.prepare(`
+      INSERT INTO scanner_open_interest_cache (symbol, venue, open_interest_usd, status, reason, fetched_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(symbol) DO UPDATE SET venue = excluded.venue, open_interest_usd = excluded.open_interest_usd,
+        status = excluded.status, reason = excluded.reason, fetched_at = excluded.fetched_at
+    `);
+    const setCached = (symbol: string, venue: string, value: number | null, status: 'ok' | 'unknown', reason: string | null, fetchedAt: string) => {
+      writeCache.run(symbol, venue, value, status, reason, fetchedAt);
+      if (value !== null && Number.isFinite(value) && value > 0) values.set(symbol, value);
+    };
+    const cacheFresh = (row: { fetched_at: string } | undefined): boolean => {
+      const fetchedAt = Date.parse(row?.fetched_at ?? '');
+      return Number.isFinite(fetchedAt) && Date.now() - fetchedAt < SCANNER_OI_CACHE_MS;
+    };
+    for (const venue of candidates) {
+      const bulkValue = venue.openInterestValue === null ? null : Number(venue.openInterestValue);
+      if (bulkValue !== null && Number.isFinite(bulkValue) && bulkValue > 0) {
+        setCached(venue.symbol, venue.venue, bulkValue, 'ok', null, overview.fetchedAt);
+        continue;
+      }
+      const cached = readCache(venue.symbol);
+      if (cacheFresh(cached)) {
+        if (cached?.status === 'ok' && cached.open_interest_usd !== null) values.set(venue.symbol, cached.open_interest_usd);
+        continue;
+      }
+      // Binance's bulk premium-index response deliberately omits OI. Use its documented
+      // public per-symbol OI endpoint, serialized and spaced to respect the venue budget.
+      if (venue.venue !== 'BINANCE' || !publicMarketGateway.queryOpenInterestValue) {
+        setCached(venue.symbol, venue.venue, null, 'unknown', 'open_interest_unavailable', new Date().toISOString());
+        continue;
+      }
+      const wait = scannerOiNextRequestAt - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      scannerOiNextRequestAt = Date.now() + SCANNER_OI_REQUEST_SPACING_MS;
+      try {
+        const value = Number(await publicMarketGateway.queryOpenInterestValue(venue.symbol));
+        if (!Number.isFinite(value) || value <= 0) throw new Error('open_interest_invalid');
+        setCached(venue.symbol, venue.venue, value, 'ok', null, new Date().toISOString());
+      } catch (error) {
+        const reason = error instanceof Error && /^open_interest_/.test(error.message) ? error.message : 'open_interest_fetch_failed';
+        setCached(venue.symbol, venue.venue, null, 'unknown', reason, new Date().toISOString());
+      }
+    }
+    const coverage = CATALOG_VENUES.map((venue) => {
+      const venueCandidates = candidates.filter((candidate) => candidate.venue === venue);
+      return { venue, covered: venueCandidates.filter((candidate) => values.has(candidate.symbol)).length, total: venueCandidates.length };
+    });
+    void catalog;
+    return { values, coverage };
+  };
+
+  scannerService = new ScannerService(database, {
+    loadCatalog: async () => {
+      let catalog = derivedMarketCatalog();
+      if (!catalog) {
+        await fetchInstrumentCatalog();
+        catalog = derivedMarketCatalog();
+      }
+      if (!catalog) throw new Error('market_catalog_unavailable');
+      const cached = readInstrumentCatalog(database);
+      if (!cached) throw new Error('market_catalog_unavailable');
+      return { items: cached.items, fetchedAt: cached.fetchedAt };
+    },
+    loadOpenInterest: loadScannerOpenInterest,
+    loadFundingHistory: async (symbols, requiredDataDays = 30) => {
+      const response = await fundingHistoryService.loadScannerSeries(symbols, (requiredDataDays + 2) * DAY_MS);
+      return new Map(response.entries.map((entry) => [entry.symbol, entry]));
+    },
+    candleStore,
+    notify: (type, pairKey, text) => notificationService?.notify(type, pairKey, text),
+    buildNotification: (result) => buildScannerHitMessage(result),
+    warn: (details, message) => app.log.warn(details, message),
+  });
 
   let portfolioRefreshInFlight: { generation: number; promise: Promise<LivePortfolioSnapshot> } | null = null;
   const refreshPortfolio = (): Promise<LivePortfolioSnapshot> => {
@@ -1201,6 +1297,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     privateStream.start();
     strategyEngine.start();
     fundingHistoryService.startBackground();
+    scannerService?.start();
     databaseMaintenanceTimer = setInterval(() => {
       try {
         const result = runDatabaseMaintenance(database);
@@ -1221,6 +1318,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     triggerPortfolioRefresh();
   }
   app.addHook('onClose', async () => {
+    scannerService?.stop();
     await fundingHistoryService.stopBackground();
     await strategyEngine.stop();
     if (portfolioReconcileTimer) clearTimeout(portfolioReconcileTimer);
@@ -1909,6 +2007,35 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     } catch {
       return notificationMutationError(reply, 500, 'notification_test_failed');
     }
+  });
+
+  app.get('/api/scanner', async (): Promise<ScannerResponse> => scannerService!.response(csrfTokens.issue()));
+  app.post('/api/scanner/run', {
+    config: { rateLimit: { max: 6, timeWindow: '1 minute' } },
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-read-intent'] !== 'scanner-run') return reply.code(403).send({ error: 'missing_read_intent' });
+    },
+  }, async (request, reply) => {
+    const parsed = z.object({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
+    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    addAuditEvent(database, 'scanner_run_requested', { source: 'manual' });
+    // A full first scan can take minutes. Return immediately; GET /api/scanner exposes progress
+    // while the single-flight run continues in the isolated public-data service.
+    void scannerService!.run('manual');
+    return scannerService!.response(csrfTokens.issue());
+  });
+  app.patch('/api/scanner/settings', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    preHandler: async (request, reply) => {
+      if (request.headers['x-gct-trading-intent'] !== 'update-scanner-settings') return reply.code(403).send({ error: 'missing_trading_intent' });
+    },
+  }, async (request, reply) => {
+    const parsed = ScannerSettingsSchema.extend({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
+    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    const settings = ScannerSettingsSchema.parse(Object.fromEntries(Object.entries(parsed.data).filter(([key]) => key !== 'csrfToken')));
+    const saved = scannerService!.updateSettings(settings);
+    addAuditEvent(database, 'scanner_settings_changed', settings);
+    return { ...scannerService!.response(csrfTokens.issue()), settings: saved };
   });
 
   app.post('/api/strategies', {

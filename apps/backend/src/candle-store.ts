@@ -264,6 +264,14 @@ export class CandleStore {
     })().finally(() => this.prefetching.delete(key));
   }
 
+  /** Scanner-only 4h read path through the existing throttled public backfill queue. */
+  async loadScannerCandles(symbol: string): Promise<Candle[]> {
+    const interval: CandleInterval = '4h';
+    this.hydrate(symbol, interval);
+    if (!this.backfilledRecently(symbol, interval)) await this.refresh(symbol, interval);
+    return this.marketHub.candles(symbol, interval);
+  }
+
   private scheduleBackfill<T>(work: () => Promise<T>, urgent: boolean): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const job: BackfillJob = {

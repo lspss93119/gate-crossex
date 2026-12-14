@@ -144,6 +144,7 @@ interface InstrumentRow {
   exchange_type: string;
   business_type: string;
   state: string;
+  support_cross: number;
   min_size: string;
   min_notional: string | null;
   lot_size: string;
@@ -169,6 +170,7 @@ function instrumentFromRow(row: InstrumentRow): CrossExInstrument {
     exchangeType: row.exchange_type,
     businessType: row.business_type,
     state: row.state,
+    supportCross: row.support_cross !== 0,
     minSize: row.min_size,
     minNotional: row.min_notional,
     lotSize: row.lot_size,
@@ -185,7 +187,7 @@ function instrumentFromRow(row: InstrumentRow): CrossExInstrument {
 
 export function readInstrumentCatalog(database: Database.Database): CachedInstrumentCatalog | null {
   const rows = database.prepare(`
-    SELECT symbol, exchange_type, business_type, state, min_size, min_notional, lot_size,
+    SELECT symbol, exchange_type, business_type, state, support_cross, min_size, min_notional, lot_size,
       tick_size, max_num_orders, max_market_size, max_limit_size, contract_size,
       liquidation_fee, default_leverage, delist_time, fetched_at
     FROM crossex_instruments
@@ -202,16 +204,16 @@ export function replaceInstrumentCatalog(
 ): void {
   const insert = database.prepare(`
     INSERT INTO crossex_instruments (
-      symbol, exchange_type, business_type, state, min_size, min_notional, lot_size,
+      symbol, exchange_type, business_type, state, support_cross, min_size, min_notional, lot_size,
       tick_size, max_num_orders, max_market_size, max_limit_size, contract_size,
       liquidation_fee, default_leverage, delist_time, fetched_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   database.transaction(() => {
     database.prepare('DELETE FROM crossex_instruments').run();
     for (const item of items) {
       insert.run(
-        item.symbol, item.exchangeType, item.businessType, item.state, item.minSize,
+        item.symbol, item.exchangeType, item.businessType, item.state, item.supportCross === false ? 0 : 1, item.minSize,
         item.minNotional, item.lotSize, item.tickSize, item.maxNumOrders,
         item.maxMarketSize, item.maxLimitSize, item.contractSize,
         item.liquidationFee, item.defaultLeverage, item.delistTime, fetchedAt,

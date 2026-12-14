@@ -6,6 +6,7 @@ import { openDatabase } from './database.js';
 import { FundingHistoryService } from './funding-history.js';
 
 const DAY = 24 * 60 * 60_000;
+const HOUR = 60 * 60_000;
 const NOW = 100 * DAY;
 const NO_SPACING = {
   GATE: 0,
@@ -163,6 +164,28 @@ describe('funding history service', () => {
         points: [{ timestamp: NOW - (DAY / 2), rate: '-0.002' }],
       }],
     });
+  });
+
+  it('lets the scanner read 32 days while ordinary series requests stay capped at 30', async () => {
+    const database = testDatabase();
+    const symbol = 'BINANCE_FUTURE_BTC_USDT';
+    const queryFundingHistory = vi.fn(async () => [
+      { timestamp: NOW - (32 * DAY) + (8 * HOUR), rate: '0.001' },
+      { timestamp: NOW - (31 * DAY), rate: '0.001' },
+      { timestamp: NOW - DAY, rate: '0.001' },
+    ]);
+    const service = new FundingHistoryService(database, gatewayWithHistory(queryFundingHistory), {
+      now: () => NOW,
+      venueSpacingMs: NO_SPACING,
+    });
+
+    const scanner = await service.loadScannerSeries([symbol], 32 * DAY);
+    expect(scanner.from).toBe(NOW - (32 * DAY));
+    expect(scanner.entries[0]?.points).toHaveLength(3);
+
+    const ordinary = await service.loadSeries([symbol], 32 * DAY);
+    expect(ordinary.from).toBe(NOW - (30 * DAY));
+    expect(ordinary.entries[0]?.points).toHaveLength(1);
   });
 
   it('waits for a stale series tail to refresh before returning chart points', async () => {

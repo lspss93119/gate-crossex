@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { HedgeGroup, LegGuardResponse, LegGuardSettings, TradingMode } from './api.js';
 import { VenueCell, exchanges, formatAmount, symbolParts } from './route-shared.js';
 import { useLanguage } from './i18n.js';
@@ -142,7 +143,7 @@ export function Modal({ labelledBy, onClose, children, wide = false, className =
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+  const content = <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <section
       className={`transfer-confirm-modal leg-guard-modal${wide ? ' wide' : ''}${className ? ` ${className}` : ''}`}
       role="dialog"
@@ -154,6 +155,7 @@ export function Modal({ labelledBy, onClose, children, wide = false, className =
       {children}
     </section>
   </div>;
+  return typeof document === 'undefined' ? content : createPortal(content, document.body);
 }
 
 type PendingAction =

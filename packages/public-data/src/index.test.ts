@@ -6,6 +6,16 @@ function response(payload: unknown): Promise<Response> {
 }
 
 describe('venue public market data client', () => {
+  it('hydrates Binance per-symbol open interest from public OI and mark price endpoints', async () => {
+    const fetchMock = vi.fn((url: string | URL | Request) => String(url).includes('/openInterest?')
+      ? response({ symbol: 'BTCUSDT', openInterest: '2.5', time: 1_783_703_477_021 })
+      : response({ markPrice: '64000', indexPrice: '64000', lastFundingRate: '0.0001', nextFundingTime: 1_783_728_000_000, time: 1_783_703_462_000 }));
+    const client = new VenuePublicMarketDataClient(fetchMock as typeof fetch);
+
+    await expect(client.queryOpenInterestValue('BINANCE_FUTURE_BTC_USDT')).resolves.toBe('160000');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('normalizes Binance book, mark, index, and funding data without credentials', async () => {
     const fetchMock = vi.fn((url: string | URL | Request, init?: RequestInit) => {
       expect(new Headers(init?.headers).has('KEY')).toBe(false);
