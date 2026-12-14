@@ -272,6 +272,14 @@ export class CandleStore {
     return this.marketHub.candles(symbol, interval);
   }
 
+  /** Scanner compute path: read only the persisted 4h rows, never hydrate or backfill. */
+  readScannerCandles(symbol: string): Candle[] {
+    return (this.readSeries.all(symbol, '4h') as CandleRow[]).reverse().map((row) => ({
+      startTime: row.start_time, open: row.open, high: row.high, low: row.low,
+      close: row.close, volume: row.volume, closed: true,
+    }));
+  }
+
   private scheduleBackfill<T>(work: () => Promise<T>, urgent: boolean): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const job: BackfillJob = {

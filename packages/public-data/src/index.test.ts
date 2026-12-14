@@ -401,6 +401,20 @@ describe('realized funding history', () => {
     ]));
   });
 
+  it('accepts the sparse funding-rate rows returned by OKX USDC perpetuals', async () => {
+    const fetchMock = vi.fn(() => response({
+      code: '0', msg: '', data: [
+        { fundingRate: '0.0001', fundingTime: '4000' },
+        { fundingRate: null, realizedRate: '-0.00003', fundingTime: '8000' },
+      ],
+    }));
+    const client = new VenuePublicMarketDataClient(fetchMock as typeof fetch);
+    await expect(client.queryFundingHistory('OKX_FUTURE_BTC_USDC', 1_000, 10_000)).resolves.toEqual([
+      { timestamp: 4_000, rate: '0.0001' },
+      { timestamp: 8_000, rate: '-0.00003' },
+    ]);
+  });
+
   it('signs Lighter hourly settlements by paying side and walks back overflowing windows', async () => {
     const requests: string[] = [];
     const fetchMock = vi.fn((url: string | URL | Request) => {

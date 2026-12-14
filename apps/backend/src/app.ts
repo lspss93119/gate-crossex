@@ -76,6 +76,8 @@ import { CandleStore } from './candle-store.js';
 import { FundingHistoryService } from './funding-history.js';
 import { FundingOverviewService } from './funding-overview.js';
 import { ScannerService, type ScannerOpenInterestSnapshot } from './scanner-service.js';
+import { ScannerDataRefresher } from './scanner-data-refresher.js';
+import { buildScannerUniverse, scannerCandidates } from './scanner-universe.js';
 import { canonicalMarketAsset } from './market-asset-aliases.js';
 import { CrossExMarketHub, CANDLE_INTERVALS, type MarketDefinition, type MarketHubMessage } from './market-hub.js';
 import { StrategyEngine, StrategyEngineError, type StrategyEngineOptions } from './strategy-engine.js';
@@ -139,8 +141,6 @@ const BOROS_STRATEGIES_URL = 'https://api-boros.pendle.finance/apis/v1/strategie
 const BOROS_MARKETS_URL = 'https://api-boros.pendle.finance/apis/v1/markets/by-ids';
 const BOROS_STRATEGIES_CACHE_MS = 30_000;
 const DAY_MS = 24 * 60 * 60_000;
-const SCANNER_OI_CACHE_MS = 60 * 60_000;
-const SCANNER_OI_REQUEST_SPACING_MS = 100;
 
 const CATALOG_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'KRAKEN', 'HYPERLIQUID', 'DERIBIT', 'LIGHTER'] as const;
 const QUOTE_PREFERENCE = ['USDT', 'USDC', 'USD'] as const;
@@ -654,6 +654,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   let legGuard: LegGuardService | null = null;
   let notificationService: NotificationService | null = null;
   let scannerService: ScannerService | null = null;
+  let scannerDataRefresher: ScannerDataRefresher | null = null;
   const legGuardEpisodes = new Map<string, { autoFlattenPlaced: boolean }>();
   const adlLastNotifiedRank = new Map<string, number>();
   let previousPrivateStreamState = privateStream.snapshot().state;
@@ -1111,87 +1112,52 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
   notificationService.setFundingHistoryLoader((symbols) => fundingHistoryService.loadMany(symbols, 14 * 24 * 60 * 60_000));
 
-  let scannerOiNextRequestAt = 0;
-  const loadScannerOpenInterest = async (catalog: { items: readonly CrossExInstrument[] }): Promise<ScannerOpenInterestSnapshot> => {
-    const derived = derivedMarketCatalog();
-    if (!derived) return { values: new Map(), coverage: [] };
-    await fundingOverviewService.ensureFresh();
-    const overview = fundingOverviewService.buildResponse(derived);
+  const readScannerCatalog = () => {
+    const cached = readInstrumentCatalog(database);
+    return cached ? { items: cached.items, fetchedAt: cached.fetchedAt } : null;
+  };
+  const readScannerOpenInterest = (catalog: { items: readonly CrossExInstrument[] }): ScannerOpenInterestSnapshot => {
     const values = new Map<string, number>();
-    const candidates = overview.assets.flatMap((asset) => asset.venues);
-    const readCacheStatement = database.prepare('SELECT symbol, venue, open_interest_usd, status, reason, fetched_at FROM scanner_open_interest_cache WHERE symbol = ?');
-    const readCache = (symbol: string) => readCacheStatement.get(symbol) as { symbol: string; venue: string; open_interest_usd: number | null; status: 'ok' | 'unknown'; reason: string | null; fetched_at: string } | undefined;
-    const writeCache = database.prepare(`
-      INSERT INTO scanner_open_interest_cache (symbol, venue, open_interest_usd, status, reason, fetched_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(symbol) DO UPDATE SET venue = excluded.venue, open_interest_usd = excluded.open_interest_usd,
-        status = excluded.status, reason = excluded.reason, fetched_at = excluded.fetched_at
-    `);
-    const setCached = (symbol: string, venue: string, value: number | null, status: 'ok' | 'unknown', reason: string | null, fetchedAt: string) => {
-      writeCache.run(symbol, venue, value, status, reason, fetchedAt);
-      if (value !== null && Number.isFinite(value) && value > 0) values.set(symbol, value);
-    };
-    const cacheFresh = (row: { fetched_at: string } | undefined): boolean => {
-      const fetchedAt = Date.parse(row?.fetched_at ?? '');
-      return Number.isFinite(fetchedAt) && Date.now() - fetchedAt < SCANNER_OI_CACHE_MS;
-    };
-    for (const venue of candidates) {
-      const bulkValue = venue.openInterestValue === null ? null : Number(venue.openInterestValue);
-      if (bulkValue !== null && Number.isFinite(bulkValue) && bulkValue > 0) {
-        setCached(venue.symbol, venue.venue, bulkValue, 'ok', null, overview.fetchedAt);
-        continue;
-      }
-      const cached = readCache(venue.symbol);
-      if (cacheFresh(cached)) {
-        if (cached?.status === 'ok' && cached.open_interest_usd !== null) values.set(venue.symbol, cached.open_interest_usd);
-        continue;
-      }
-      // Binance's bulk premium-index response deliberately omits OI. Use its documented
-      // public per-symbol OI endpoint, serialized and spaced to respect the venue budget.
-      if (venue.venue !== 'BINANCE' || !publicMarketGateway.queryOpenInterestValue) {
-        setCached(venue.symbol, venue.venue, null, 'unknown', 'open_interest_unavailable', new Date().toISOString());
-        continue;
-      }
-      const wait = scannerOiNextRequestAt - Date.now();
-      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-      scannerOiNextRequestAt = Date.now() + SCANNER_OI_REQUEST_SPACING_MS;
-      try {
-        const value = Number(await publicMarketGateway.queryOpenInterestValue(venue.symbol));
-        if (!Number.isFinite(value) || value <= 0) throw new Error('open_interest_invalid');
-        setCached(venue.symbol, venue.venue, value, 'ok', null, new Date().toISOString());
-      } catch (error) {
-        const reason = error instanceof Error && /^open_interest_/.test(error.message) ? error.message : 'open_interest_fetch_failed';
-        setCached(venue.symbol, venue.venue, null, 'unknown', reason, new Date().toISOString());
-      }
-    }
     const coverage = CATALOG_VENUES.map((venue) => {
-      const venueCandidates = candidates.filter((candidate) => candidate.venue === venue);
-      return { venue, covered: venueCandidates.filter((candidate) => values.has(candidate.symbol)).length, total: venueCandidates.length };
+      const items = scannerCandidates(catalog.items).filter((item) => item.exchangeType === venue);
+      for (const item of items) {
+        const row = database.prepare('SELECT open_interest_usd, status, fetched_at FROM scanner_open_interest_cache WHERE symbol = ?').get(item.symbol) as { open_interest_usd: number | null; status: string; fetched_at: string } | undefined;
+        if (row?.status === 'ok' && row.open_interest_usd !== null && Number.isFinite(row.open_interest_usd) && Date.now() - Date.parse(row.fetched_at) < 2 * 60 * 60_000) values.set(item.symbol, row.open_interest_usd);
+      }
+      return { venue, covered: items.filter((item) => values.has(item.symbol)).length, total: items.length };
     });
-    void catalog;
     return { values, coverage };
   };
 
   scannerService = new ScannerService(database, {
-    loadCatalog: async () => {
-      let catalog = derivedMarketCatalog();
-      if (!catalog) {
-        await fetchInstrumentCatalog();
-        catalog = derivedMarketCatalog();
-      }
-      if (!catalog) throw new Error('market_catalog_unavailable');
-      const cached = readInstrumentCatalog(database);
-      if (!cached) throw new Error('market_catalog_unavailable');
-      return { items: cached.items, fetchedAt: cached.fetchedAt };
-    },
-    loadOpenInterest: loadScannerOpenInterest,
-    loadFundingHistory: async (symbols, requiredDataDays = 30) => {
-      const response = await fundingHistoryService.loadScannerSeries(symbols, (requiredDataDays + 2) * DAY_MS);
-      return new Map(response.entries.map((entry) => [entry.symbol, entry]));
-    },
-    candleStore,
+    loadCatalog: readScannerCatalog,
+    loadOpenInterest: readScannerOpenInterest,
+    loadFundingHistory: (symbols, requiredDataDays = 30) => new Map(
+      fundingHistoryService.readScannerSeries(symbols, (requiredDataDays + 2) * DAY_MS).entries.map((entry) => [entry.symbol, entry]),
+    ),
+    candleStore: { readScannerCandles: (symbol) => candleStore.readScannerCandles(symbol) },
+    dataFreshness: (catalog, symbols, now) => scannerDataRefresher?.freshness(catalog, symbols, now) ?? [],
+    refreshProgress: () => scannerDataRefresher?.progress() ?? { status: 'idle', phase: 'scanner_refresh_idle', completed: 0, total: 0, changed: 0, lastRunAt: null, error: null },
     notify: (type, pairKey, text) => notificationService?.notify(type, pairKey, text),
     buildNotification: (result) => buildScannerHitMessage(result),
+    warn: (details, message) => app.log.warn(details, message),
+  });
+  scannerDataRefresher = new ScannerDataRefresher(database, publicMarketGateway, {
+    loadCatalog: readScannerCatalog,
+    requiredDataDays: () => scannerService?.settings().requiredDataDays ?? 30,
+    minOpenInterestUsd: () => scannerService?.settings().minOpenInterestUsd ?? 1_000_000,
+    prioritySymbols: () => {
+      const cachedCatalog = readScannerCatalog();
+      const listed = cachedCatalog ? buildScannerUniverse({
+        items: cachedCatalog.items,
+        openInterestUsd: readScannerOpenInterest(cachedCatalog).values,
+        minOpenInterestUsd: scannerService?.settings().minOpenInterestUsd ?? 1_000_000,
+      }).flatMap((pair) => [pair.shortSymbol, pair.longSymbol]) : [];
+      const rows = database.prepare("SELECT left_symbol, right_symbol FROM hedge_groups WHERE status IN ('normal', 'warning', 'single_leg')").all() as Array<{ left_symbol: string; right_symbol: string }>;
+      return [...listed, ...rows.flatMap((row) => [row.left_symbol, row.right_symbol])];
+    },
+    setProgress: (value) => scannerService?.setRefreshProgress(value),
+    onChanged: () => { void scannerService?.run('timer'); },
     warn: (details, message) => app.log.warn(details, message),
   });
 
@@ -1297,6 +1263,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     privateStream.start();
     strategyEngine.start();
     fundingHistoryService.startBackground();
+    scannerDataRefresher?.start();
     scannerService?.start();
     databaseMaintenanceTimer = setInterval(() => {
       try {
@@ -1319,6 +1286,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   }
   app.addHook('onClose', async () => {
     scannerService?.stop();
+    await scannerDataRefresher?.stop();
     await fundingHistoryService.stopBackground();
     await strategyEngine.stop();
     if (portfolioReconcileTimer) clearTimeout(portfolioReconcileTimer);

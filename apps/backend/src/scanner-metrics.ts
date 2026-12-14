@@ -22,6 +22,7 @@ export interface ScannerSeries {
   points: readonly ScannerFundingPoint[];
   coverageFrom?: number;
   coverageTo?: number;
+  unavailableReason?: string;
 }
 
 export interface ScannerMetricSettings {
@@ -45,6 +46,8 @@ export interface ScannerMetricInput {
   longFunding: ScannerSeries;
   shortCandles: readonly ScannerCandle[];
   longCandles: readonly ScannerCandle[];
+  shortPriceUnavailable?: boolean;
+  longPriceUnavailable?: boolean;
   settings: ScannerMetricSettings;
 }
 
@@ -188,7 +191,9 @@ export function calculateScannerMetrics(input: ScannerMetricInput): ScannerMetri
     || !hasRequiredFundingHistory(input.longFunding, now, settings.requiredDataDays);
   const recent = (series: ScannerSeries): ScannerSeries => ({ points: series.points.filter((point) => point.timestamp > now - WINDOW_7D_MS) });
   const gap = hasUnfillableGap(recent(input.shortFunding)) || hasUnfillableGap(recent(input.longFunding));
-  const excludedData = insufficient ? 'insufficient_history' : gap ? 'funding_gap' : null;
+  const excludedData = input.shortFunding.unavailableReason || input.longFunding.unavailableReason
+    || input.shortPriceUnavailable || input.longPriceUnavailable
+    ? 'data_unavailable' : insufficient ? 'insufficient_history' : gap ? 'funding_gap' : null;
   const from7d = now - WINDOW_7D_MS;
   const buckets7d = buildBuckets(short, long, from7d, now);
   const buckets24h = buckets7d.filter((bucket) => bucket.start > now - WINDOW_24H_MS);
@@ -208,7 +213,7 @@ export function calculateScannerMetrics(input: ScannerMetricInput): ScannerMetri
   const averageNetPer8h = realized7d / 21;
   const cooling = averageNetPer8h > 0 && current8h < averageNetPer8h / 2;
   const excludedReason = excludedData
-    ?? (buckets7d.length === 0 ? 'funding_unavailable' : null)
+    ?? (buckets7d.length === 0 ? 'data_unavailable' : null)
     ?? (spreads.length === 0 ? 'price_unavailable' : null)
     ?? (ranges.some((range) => range !== null && range > settings.maxPriceRange7d) ? 'price_volatility' : null);
   const estimatedNet7d = realized7d * settings.continuationFactor - settings.roundTripCost;

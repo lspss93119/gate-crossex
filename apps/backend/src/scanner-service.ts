@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import type { Candle, CrossExInstrument, FundingHistorySeriesEntry, ScannerDiagnostics, ScannerOpenInterestCoverage, ScannerProgress, ScannerResponse, ScannerResult, ScannerSettings } from '@gate-crossex/shared-types';
+import type { Candle, CrossExInstrument, FundingHistorySeriesEntry, ScannerDiagnostics, ScannerOpenInterestCoverage, ScannerProgress, ScannerRefreshProgress, ScannerResponse, ScannerResult, ScannerSettings, ScannerVenueFreshness } from '@gate-crossex/shared-types';
 import { ScannerDiagnosticsSchema, ScannerOpenInterestCoverageSchema, ScannerProgressSchema, ScannerResultSchema, ScannerSettingsSchema } from '@gate-crossex/shared-types';
 import { calculateScannerMetrics, type ScannerCandle, type ScannerFundingPoint, type ScannerMetricSettings } from './scanner-metrics.js';
 import { buildScannerUniverse, countMissingOpenInterestPairs } from './scanner-universe.js';
+import { readScannerDataFailure } from './repositories.js';
 const DEFAULT_SETTINGS: ScannerSettings = {
   minOpenInterestUsd: 1_000_000,
   sustainDelta7d24h: 0.002,
@@ -24,17 +25,19 @@ const DEFAULT_SETTINGS: ScannerSettings = {
 
 export interface ScannerCatalog { items: readonly CrossExInstrument[]; fetchedAt: string; }
 export interface ScannerCandleStore {
-  loadScannerCandles(symbol: string): Promise<Candle[]>;
+  readScannerCandles(symbol: string): Candle[];
 }
 export interface ScannerOpenInterestSnapshot {
   values: ReadonlyMap<string, number>;
   coverage: readonly ScannerOpenInterestCoverage[];
 }
 export interface ScannerDependencies {
-  loadCatalog(): Promise<ScannerCatalog>;
-  loadOpenInterest(catalog: ScannerCatalog): Promise<ReadonlyMap<string, number> | ScannerOpenInterestSnapshot>;
-  loadFundingHistory(symbols: readonly string[], requiredDataDays?: number): Promise<ReadonlyMap<string, FundingHistorySeriesEntry>>;
+  loadCatalog(): ScannerCatalog | null;
+  loadOpenInterest(catalog: ScannerCatalog): ReadonlyMap<string, number> | ScannerOpenInterestSnapshot;
+  loadFundingHistory(symbols: readonly string[], requiredDataDays?: number): ReadonlyMap<string, FundingHistorySeriesEntry>;
   candleStore: ScannerCandleStore;
+  dataFreshness?: (catalog: ScannerCatalog, symbols: readonly string[], now: number) => readonly ScannerVenueFreshness[];
+  refreshProgress?: () => ScannerRefreshProgress;
   notify(type: 'scanner_hit', pairKey: string, text: string): void;
   buildNotification(result: ScannerResult): string;
   now?: () => number;
@@ -62,11 +65,11 @@ function nativeIntervalHours(symbol: string): number {
   const venue = symbol.split('_', 1)[0];
   return ['KRAKEN', 'HYPERLIQUID', 'DERIBIT', 'LIGHTER'].includes(venue) ? 1 : 8;
 }
-function toFunding(entry: FundingHistorySeriesEntry | undefined, symbol: string): { points: ScannerFundingPoint[]; coverageFrom?: number; coverageTo?: number } {
-  if (!entry || entry.status !== 'ok') return { points: [] };
+function toFunding(entry: FundingHistorySeriesEntry | undefined, symbol: string): { points: ScannerFundingPoint[]; coverageFrom?: number; coverageTo?: number; unavailableReason?: string } {
+  if (!entry || entry.status !== 'ok') return { points: [], unavailableReason: entry?.unavailableReason ?? 'data_unavailable' };
   const intervalHours = nativeIntervalHours(symbol);
   const points = entry.points.map((point) => ({ timestamp: point.timestamp, rate: Number(point.rate), intervalHours })).filter((point) => Number.isFinite(point.rate));
-  return { points, coverageFrom: entry.points[0]?.timestamp, coverageTo: entry.points.at(-1)?.timestamp };
+  return { points, coverageFrom: entry.points[0]?.timestamp, coverageTo: entry.points.at(-1)?.timestamp, ...(entry.unavailableReason ? { unavailableReason: entry.unavailableReason } : {}) };
 }
 function toCandles(candles: readonly Candle[]): ScannerCandle[] {
   return candles.flatMap((candle) => {
@@ -86,7 +89,7 @@ function emptyDiagnostics(missingOi = 0, evaluatedPairs = 0): ScannerDiagnostics
   return ScannerDiagnosticsSchema.parse({
     evaluatedPairs,
     outcomes: { open: 0, spread: 0, watch: 0, hidden: 0 },
-    exclusions: { belowEntryGate: 0, insufficientHistory: 0, dataGap: 0, priceRange: 0, missingPrice: 0, missingOi },
+    exclusions: { belowEntryGate: 0, insufficientHistory: 0, dataGap: 0, dataUnavailable: 0, priceRange: 0, missingPrice: 0, missingOi },
   });
 }
 
@@ -99,6 +102,8 @@ export class ScannerService {
   private progressValue: ScannerProgress = progress('idle', 0, 0, 'scanner_phase_idle', null);
   private oiCoverage: ScannerOpenInterestCoverage[] = [];
   private diagnosticsValue: ScannerDiagnostics = emptyDiagnostics();
+  private freshnessValue: ScannerVenueFreshness[] = [];
+  private refreshProgressValue: ScannerRefreshProgress = { status: 'idle', phase: 'scanner_refresh_idle', completed: 0, total: 0, changed: 0, lastRunAt: null, error: null };
   private lastRunAt: string | null = null;
   private nextRunAt: string | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -116,8 +121,10 @@ export class ScannerService {
 
   settings(): ScannerSettings { return { ...this.settingsValue }; }
 
+  setRefreshProgress(value: ScannerRefreshProgress): void { this.refreshProgressValue = value; }
+
   response(csrfToken: string): ScannerResponse {
-    return { results: this.results, progress: this.progressValue, settings: this.settings(), lastRunAt: this.lastRunAt, nextRunAt: this.nextRunAt, openInterestCoverage: this.oiCoverage, diagnostics: this.diagnosticsValue, csrfToken };
+    return { results: this.results, progress: this.progressValue, settings: this.settings(), lastRunAt: this.lastRunAt, nextRunAt: this.nextRunAt, openInterestCoverage: this.oiCoverage, diagnostics: this.diagnosticsValue, dataFreshness: this.freshnessValue, refreshProgress: this.refreshProgressValue, csrfToken };
   }
 
   updateSettings(settings: ScannerSettings): ScannerSettings {
@@ -162,6 +169,7 @@ export class ScannerService {
       });
     }, delayMs);
     this.timer.unref?.();
+    this.persistRun();
   }
 
   async run(source: 'manual' | 'timer' | 'startup' = 'manual'): Promise<ScannerResponse> {
@@ -175,9 +183,10 @@ export class ScannerService {
   private async execute(runId: string): Promise<ScannerResponse> {
     try {
       this.progressValue = progress('running', 0, 0, 'scanner_phase_catalog', runId);
-      const catalog = await this.dependencies.loadCatalog();
+      const catalog = this.dependencies.loadCatalog();
+      if (!catalog) throw new Error('market_catalog_unavailable');
       this.progressValue = progress('running', 0, 0, 'scanner_phase_open_interest', runId);
-      const openInterest = await this.dependencies.loadOpenInterest(catalog);
+      const openInterest = this.dependencies.loadOpenInterest(catalog);
       const oi = 'coverage' in openInterest ? openInterest.values : openInterest;
       this.oiCoverage = 'coverage' in openInterest ? [...openInterest.coverage] : [];
       const universeInput = { items: catalog.items, openInterestUsd: oi, minOpenInterestUsd: this.settingsValue.minOpenInterestUsd };
@@ -185,25 +194,12 @@ export class ScannerService {
       const diagnostics = emptyDiagnostics(countMissingOpenInterestPairs(universeInput), pairs.length);
       const symbols = [...new Set(pairs.flatMap((pair) => [pair.shortSymbol, pair.longSymbol]))];
       this.progressValue = progress('running', 0, symbols.length * 2 + pairs.length, 'scanner_phase_funding_history', runId);
-      const funding = new Map<string, FundingHistorySeriesEntry>();
-      for (let start = 0; start < symbols.length; start += 50) {
-        const batch = symbols.slice(start, start + 50);
-        const loaded = await this.dependencies.loadFundingHistory(batch, this.settingsValue.requiredDataDays);
-        for (const symbol of batch) {
-          const entry = loaded.get(symbol);
-          if (entry) {
-            funding.set(symbol, entry);
-            this.cacheInput(symbol, 'funding', entry);
-          }
-          this.progressValue = progress('running', Math.min(symbols.length, start + batch.indexOf(symbol) + 1), symbols.length * 2 + pairs.length, 'scanner_phase_funding_history', runId);
-        }
-      }
+      const funding = this.dependencies.loadFundingHistory(symbols, this.settingsValue.requiredDataDays);
       const candles = new Map<string, ScannerCandle[]>();
       for (let index = 0; index < symbols.length; index += 1) {
         const symbol = symbols[index]!;
-        const loadedCandles = toCandles(await this.dependencies.candleStore.loadScannerCandles(symbol));
+        const loadedCandles = toCandles(this.dependencies.candleStore.readScannerCandles(symbol));
         candles.set(symbol, loadedCandles);
-        this.cacheInput(symbol, 'candles', loadedCandles);
         this.progressValue = progress('running', symbols.length + index + 1, symbols.length * 2 + pairs.length, 'scanner_phase_candles', runId);
       }
 
@@ -214,6 +210,8 @@ export class ScannerService {
         const metrics = calculateScannerMetrics({
           now: this.now(), shortFunding: toFunding(funding.get(pair.shortSymbol), pair.shortSymbol), longFunding: toFunding(funding.get(pair.longSymbol), pair.longSymbol),
           shortCandles: candles.get(pair.shortSymbol) ?? [], longCandles: candles.get(pair.longSymbol) ?? [],
+          shortPriceUnavailable: Boolean(readScannerDataFailure(this.database, pair.shortSymbol, 'candles')),
+          longPriceUnavailable: Boolean(readScannerDataFailure(this.database, pair.longSymbol, 'candles')),
           settings: this.settingsValue as ScannerMetricSettings,
         });
         const result: ScannerResult = ScannerResultSchema.parse({
@@ -233,6 +231,7 @@ export class ScannerService {
         else if (result.verdict === '观察') diagnostics.outcomes.watch += 1;
         else diagnostics.outcomes.hidden += 1;
         if (result.excludedReason === 'insufficient_history') diagnostics.exclusions.insufficientHistory += 1;
+        else if (result.excludedReason === 'data_unavailable') diagnostics.exclusions.dataUnavailable += 1;
         else if (result.excludedReason === 'funding_gap' || result.excludedReason === 'funding_unavailable') diagnostics.exclusions.dataGap += 1;
         else if (result.excludedReason === 'price_volatility') diagnostics.exclusions.priceRange += 1;
         else if (result.excludedReason === 'price_unavailable') diagnostics.exclusions.missingPrice += 1;
@@ -250,6 +249,10 @@ export class ScannerService {
       for (const key of [...this.notifiedHits]) if (!activeHits.has(key)) this.notifiedHits.delete(key);
       this.results = nextResults.sort((left, right) => right.sortedValue - left.sortedValue);
       this.diagnosticsValue = diagnostics;
+      this.freshnessValue = this.dependencies.dataFreshness
+        ? [...this.dependencies.dataFreshness(catalog, symbols, this.now())]
+        : [];
+      if (this.dependencies.refreshProgress) this.refreshProgressValue = this.dependencies.refreshProgress();
       this.lastRunAt = new Date(this.now()).toISOString();
       this.progressValue = progress('completed', symbols.length * 2 + pairs.length, symbols.length * 2 + pairs.length, 'scanner_phase_completed', runId);
       this.persistRun();

@@ -160,6 +160,7 @@ export const ScannerDiagnosticsSchema = z.object({
     belowEntryGate: z.number().int().nonnegative(),
     insufficientHistory: z.number().int().nonnegative(),
     dataGap: z.number().int().nonnegative(),
+    dataUnavailable: z.number().int().nonnegative(),
     priceRange: z.number().int().nonnegative(),
     missingPrice: z.number().int().nonnegative(),
     missingOi: z.number().int().nonnegative(),
@@ -167,11 +168,36 @@ export const ScannerDiagnosticsSchema = z.object({
 });
 export type ScannerDiagnostics = z.infer<typeof ScannerDiagnosticsSchema>;
 
+export const ScannerVenueFreshnessSchema = z.object({
+  venue: z.string(),
+  newestFundingAt: z.string().nullable(),
+  newestCandleAt: z.string().nullable(),
+  newestOpenInterestAt: z.string().nullable(),
+  staleSymbols: z.number().int().nonnegative(),
+  missingSymbols: z.number().int().nonnegative(),
+  pausedUntil: z.string().nullable(),
+  pauseReason: z.string().nullable(),
+});
+export type ScannerVenueFreshness = z.infer<typeof ScannerVenueFreshnessSchema>;
+
+export const ScannerRefreshProgressSchema = z.object({
+  status: z.enum(['idle', 'running', 'completed', 'error']),
+  phase: z.string(),
+  completed: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  changed: z.number().int().nonnegative(),
+  lastRunAt: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type ScannerRefreshProgress = z.infer<typeof ScannerRefreshProgressSchema>;
+
 export const ScannerResponseSchema = z.object({
   results: z.array(ScannerResultSchema), progress: ScannerProgressSchema,
   settings: ScannerSettingsSchema, lastRunAt: z.string().nullable(), nextRunAt: z.string().nullable(),
   openInterestCoverage: z.array(ScannerOpenInterestCoverageSchema),
   diagnostics: ScannerDiagnosticsSchema,
+  dataFreshness: z.array(ScannerVenueFreshnessSchema),
+  refreshProgress: ScannerRefreshProgressSchema,
   csrfToken: z.string().min(20),
 });
 export type ScannerResponse = z.infer<typeof ScannerResponseSchema>;
@@ -809,6 +835,7 @@ export const FundingHistorySeriesEntrySchema = z.object({
   status: z.enum(['ok', 'unavailable']),
   points: z.array(FundingHistoryPointSchema),
   fetchedAt: z.string(),
+  unavailableReason: z.string().optional(),
 });
 export type FundingHistorySeriesEntry = z.infer<typeof FundingHistorySeriesEntrySchema>;
 

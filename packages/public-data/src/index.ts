@@ -108,7 +108,9 @@ const BinanceFundingHistoryRowSchema = z.object({
   fundingRate: numeric, fundingTime: numeric,
 });
 const OkxFundingHistoryRowSchema = z.object({
-  fundingRate: numeric, realizedRate: numeric.optional(), fundingTime: numeric,
+  // OKX USDC perpetuals can omit realizedRate (or return null) while a settlement is
+  // pending; the realized rate is absent in that row, so fall back to fundingRate.
+  fundingRate: numeric.nullable().optional(), realizedRate: numeric.nullable().optional(), fundingTime: numeric.nullable().optional(),
 });
 const BybitFundingHistorySchema = z.object({
   retCode: z.number(),

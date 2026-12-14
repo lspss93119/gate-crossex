@@ -395,6 +395,72 @@ export function recordFundingHistoryFailure(
   `).run(attemptedAt, errorCode, symbol);
 }
 
+export type ScannerDataKind = 'funding' | 'candles' | 'open_interest';
+export interface ScannerDataFailure {
+  symbol: string;
+  dataKind: ScannerDataKind;
+  venue: string;
+  reason: string;
+  attemptCount: number;
+  failedAt: string;
+  nextRetryAt: string;
+}
+
+interface ScannerDataFailureRow {
+  symbol: string;
+  data_kind: ScannerDataKind;
+  venue: string;
+  reason: string;
+  attempt_count: number;
+  failed_at: string;
+  next_retry_at: string;
+}
+
+export function readScannerDataFailure(
+  database: Database.Database,
+  symbol: string,
+  dataKind: ScannerDataKind,
+): ScannerDataFailure | null {
+  const row = database.prepare(`
+    SELECT symbol, data_kind, venue, reason, attempt_count, failed_at, next_retry_at
+    FROM scanner_data_failures WHERE symbol = ? AND data_kind = ?
+  `).get(symbol, dataKind) as ScannerDataFailureRow | undefined;
+  return row ? {
+    symbol: row.symbol, dataKind: row.data_kind, venue: row.venue, reason: row.reason,
+    attemptCount: row.attempt_count, failedAt: row.failed_at, nextRetryAt: row.next_retry_at,
+  } : null;
+}
+
+export function recordScannerDataFailure(
+  database: Database.Database,
+  symbol: string,
+  dataKind: ScannerDataKind,
+  venue: string,
+  reason: string,
+  failedAt: string,
+  retryBaseMs: number,
+): ScannerDataFailure {
+  const previous = readScannerDataFailure(database, symbol, dataKind);
+  const attemptCount = (previous?.attemptCount ?? 0) + 1;
+  const delay = Math.min(retryBaseMs * (2 ** Math.max(0, attemptCount - 1)), 24 * 60 * 60_000);
+  const nextRetryAt = new Date(Date.parse(failedAt) + delay).toISOString();
+  database.prepare(`
+    INSERT INTO scanner_data_failures (symbol, data_kind, venue, reason, attempt_count, failed_at, next_retry_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(symbol, data_kind) DO UPDATE SET venue = excluded.venue, reason = excluded.reason,
+      attempt_count = excluded.attempt_count, failed_at = excluded.failed_at, next_retry_at = excluded.next_retry_at
+  `).run(symbol, dataKind, venue, reason, attemptCount, failedAt, nextRetryAt);
+  return { symbol, dataKind, venue, reason, attemptCount, failedAt, nextRetryAt };
+}
+
+export function clearScannerDataFailure(
+  database: Database.Database,
+  symbol: string,
+  dataKind: ScannerDataKind,
+): void {
+  database.prepare('DELETE FROM scanner_data_failures WHERE symbol = ? AND data_kind = ?').run(symbol, dataKind);
+}
+
 export function pruneFundingRateHistory(database: Database.Database, cutoff: number): void {
   database.transaction(() => {
     database.prepare('DELETE FROM funding_rate_history WHERE funding_time <= ?').run(cutoff);

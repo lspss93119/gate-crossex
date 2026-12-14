@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildScannerUniverse, countMissingOpenInterestPairs } from './scanner-universe.js';
+import { buildScannerUniverse, countMissingOpenInterestPairs, scannerCandidates } from './scanner-universe.js';
 import type { CrossExInstrument } from '@gate-crossex/shared-types';
 
 function item(symbol: string, venue: string, supportCross = true): CrossExInstrument {
@@ -34,5 +34,15 @@ describe('scanner universe', () => {
     expect(countMissingOpenInterestPairs({ items, minOpenInterestUsd: 1_000_000, openInterestUsd: new Map([
       ['GATE_FUTURE_SOL_USDT', 2_000_000], ['BINANCE_FUTURE_SOL_USDT', 2_000_000],
     ]) })).toBe(4);
+  });
+
+  it('uses only live cross-supported futures as scanner candidates', () => {
+    const candidates = scannerCandidates([
+      item('BINANCE_FUTURE_BTC_USDT', 'BINANCE'),
+      { ...item('BINANCE_SPOT_BTC_USDT', 'BINANCE'), businessType: 'SPOT' },
+      { ...item('BINANCE_FUTURE_ETH_USDT', 'BINANCE'), businessType: 'MARGIN' },
+      { ...item('OKX_FUTURE_SOL_USDT', 'OKX'), state: 'suspend' },
+    ]);
+    expect(candidates.map((candidate) => candidate.symbol)).toEqual(['BINANCE_FUTURE_BTC_USDT']);
   });
 });

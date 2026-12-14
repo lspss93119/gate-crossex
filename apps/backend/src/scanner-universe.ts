@@ -9,6 +9,20 @@ export interface ScannerUniverseInput {
   minOpenInterestUsd: number;
 }
 
+/** One row that is allowed to participate in scanner OI coverage and refresh work. */
+export function isScannerCandidate(item: CrossExInstrument): boolean {
+  const symbolVenue = /^([A-Z]+)_FUTURE_/.exec(item.symbol)?.[1];
+  return item.businessType === 'FUTURE'
+    && item.state === 'live'
+    && item.supportCross !== false
+    && symbolVenue === item.exchangeType
+    && (SCANNER_VENUES as readonly string[]).includes(item.exchangeType);
+}
+
+export function scannerCandidates(items: readonly CrossExInstrument[]): CrossExInstrument[] {
+  return items.filter(isScannerCandidate);
+}
+
 export interface ScannerPair {
   pairKey: string;
   asset: string;
@@ -31,7 +45,7 @@ function venueAndAsset(symbol: string): { venue: string; asset: string } | null 
 export function buildScannerUniverse(input: ScannerUniverseInput): ScannerPair[] {
   const byAsset = new Map<string, Map<string, { item: CrossExInstrument; oi: number }>>();
   for (const item of input.items) {
-    if (item.businessType !== 'FUTURE' || item.state !== 'live' || item.supportCross === false) continue;
+    if (!isScannerCandidate(item)) continue;
     const parsed = venueAndAsset(item.symbol);
     if (!parsed || !(SCANNER_VENUES as readonly string[]).includes(parsed.venue)) continue;
     const oi = input.openInterestUsd.get(item.symbol);
@@ -71,7 +85,7 @@ export function buildScannerUniverse(input: ScannerUniverseInput): ScannerPair[]
 export function countMissingOpenInterestPairs(input: ScannerUniverseInput): number {
   const byAsset = new Map<string, Map<string, { symbol: string; hasOpenInterest: boolean }>>();
   for (const item of input.items) {
-    if (item.businessType !== 'FUTURE' || item.state !== 'live' || item.supportCross === false) continue;
+    if (!isScannerCandidate(item)) continue;
     const parsed = venueAndAsset(item.symbol);
     if (!parsed || !(SCANNER_VENUES as readonly string[]).includes(parsed.venue)) continue;
     const asset = canonicalMarketAsset(parsed.venue, item.businessType, parsed.asset);

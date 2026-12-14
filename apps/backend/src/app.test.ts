@@ -564,7 +564,7 @@ describe('local backend', () => {
       authenticatedTradingEnabled: false,
       tradingMode: 'unset',
       mode: 'live',
-      database: { migrationCount: 24, currentMigration: '0024_scanner_diagnostics.sql' },
+      database: { migrationCount: 25, currentMigration: '0025_scanner_data_failures.sql' },
       security: {
         credentialStorage: 'memory_test_only',
         credentialEntryPath: '/secure/credentials',

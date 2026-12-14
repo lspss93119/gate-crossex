@@ -5,6 +5,7 @@ import type Database from 'better-sqlite3';
 import type { Candle, CrossExInstrument, FundingHistorySeriesEntry } from '@gate-crossex/shared-types';
 import { openDatabase } from './database.js';
 import { ScannerService } from './scanner-service.js';
+import { calculateScannerMetrics } from './scanner-metrics.js';
 
 const DAY = 24 * 60 * 60_000;
 const NOW = 30 * DAY;
@@ -27,10 +28,10 @@ function harness(database: Database.Database) {
   const notifications: string[] = [];
   const service = new ScannerService(database, {
     now: () => NOW,
-    loadCatalog: async () => ({ items: symbols.map((symbol, index) => item(symbol, index === 0 ? 'BINANCE' : 'OKX')), fetchedAt: new Date(NOW).toISOString() }),
-    loadOpenInterest: async () => ({ values: new Map(symbols.map((symbol) => [symbol, 2_000_000])), coverage: [{ venue: 'BINANCE', covered: 1, total: 1 }, { venue: 'OKX', covered: 1, total: 1 }] }),
-    loadFundingHistory: async (requested) => new Map(requested.map((symbol) => [symbol, entry(symbol, positive && symbol.startsWith('BINANCE') ? 0.0004 : 0)])),
-    candleStore: { loadScannerCandles: async (symbol) => candles(symbol.startsWith('BINANCE') ? '110' : '100') },
+    loadCatalog: () => ({ items: symbols.map((symbol, index) => item(symbol, index === 0 ? 'BINANCE' : 'OKX')), fetchedAt: new Date(NOW).toISOString() }),
+    loadOpenInterest: () => ({ values: new Map(symbols.map((symbol) => [symbol, 2_000_000])), coverage: [{ venue: 'BINANCE', covered: 1, total: 1 }, { venue: 'OKX', covered: 1, total: 1 }] }),
+    loadFundingHistory: (requested) => new Map(requested.map((symbol) => [symbol, entry(symbol, positive && symbol.startsWith('BINANCE') ? 0.0004 : 0)])),
+    candleStore: { readScannerCandles: (symbol: string) => candles(symbol.startsWith('BINANCE') ? '110' : '100') },
     notify: (_type, pairKey, text) => notifications.push(`${pairKey}:${text}`),
     buildNotification: (result) => `${result.asset} ${result.verdict}`,
   });
@@ -47,6 +48,17 @@ describe('ScannerService', () => {
     expect(first.diagnostics.evaluatedPairs).toBe(2);
     expect(first.diagnostics.exclusions.missingOi).toBe(0);
     expect(notifications).toHaveLength(1);
+    const forwardSymbols = ['BINANCE_FUTURE_BTC_USDT', 'OKX_FUTURE_BTC_USDT'];
+    const direct = calculateScannerMetrics({
+      now: NOW,
+      shortFunding: { points: entry(forwardSymbols[0]!, 0.0004).points.map((point) => ({ timestamp: point.timestamp, rate: Number(point.rate), intervalHours: 8 })) },
+      longFunding: { points: entry(forwardSymbols[1]!, 0).points.map((point) => ({ timestamp: point.timestamp, rate: 0, intervalHours: 8 })) },
+      shortCandles: candles('110').map((point) => ({ startTime: point.startTime, close: 110, high: 110, low: 110 })),
+      longCandles: candles('100').map((point) => ({ startTime: point.startTime, close: 100, high: 100, low: 100 })),
+      settings: first.settings,
+    });
+    const forward = first.results.find((result) => result.shortVenue === 'BINANCE');
+    expect(forward?.realized7d).toBeCloseTo(direct.realized7d);
     await service.run();
     expect(notifications).toHaveLength(1);
     setPositive(false);
@@ -60,6 +72,27 @@ describe('ScannerService', () => {
     expect(restarted.notifications).toHaveLength(0);
     const imports = readFileSync(resolve(process.cwd(), 'src/scanner-service.ts'), 'utf8').split('\n').filter((line) => line.startsWith('import ')).join('\n');
     expect(imports).not.toMatch(/trading-runtime|createOrder|cancelOrder|leverage|transfer/i);
+    database.close();
+  });
+
+  it('computes a thousand-symbol cache snapshot without invoking any network path', async () => {
+    const database = openDatabase(':memory:', resolve(process.cwd(), '../../migrations'));
+    const symbols = Array.from({ length: 500 }, (_, index) => [
+      `BINANCE_FUTURE_ASSET${index}_USDT`, `OKX_FUTURE_ASSET${index}_USDT`,
+    ]).flat();
+    const started = performance.now();
+    const service = new ScannerService(database, {
+      now: () => NOW,
+      loadCatalog: () => ({ items: symbols.map((value, index) => item(value, index % 2 === 0 ? 'BINANCE' : 'OKX')), fetchedAt: new Date(NOW).toISOString() }),
+      loadOpenInterest: () => ({ values: new Map(symbols.map((value) => [value, 2_000_000])), coverage: [] }),
+      loadFundingHistory: (requested) => new Map(requested.map((value) => [value, entry(value, 0.0001)])),
+      candleStore: { readScannerCandles: () => candles('100') },
+      notify: () => undefined,
+      buildNotification: () => '',
+    });
+    const result = await service.run();
+    expect(result.progress.status).toBe('completed');
+    expect(performance.now() - started).toBeLessThan(2_000);
     database.close();
   });
 
