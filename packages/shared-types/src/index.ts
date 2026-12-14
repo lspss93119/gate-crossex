@@ -543,23 +543,30 @@ export const NotificationSettingsSchema = z.object({
   fundingFlipCount: z.number().int().min(1).max(1000),
 });
 export type NotificationSettings = z.infer<typeof NotificationSettingsSchema>;
+export const TelegramChatIdSchema = z.string().trim().regex(/^-?\d+$/);
 export const NotificationSettingsInputSchema = NotificationSettingsSchema.extend({ csrfToken: z.string().min(20).max(200) });
 export const NotificationResponseSchema = z.object({
   settings: NotificationSettingsSchema,
   tokenConfigured: z.boolean(),
+  lastTestAt: z.string().nullable(),
+  lastTestOk: z.boolean().nullable(),
   csrfToken: z.string().min(20),
 });
 export type NotificationResponse = z.infer<typeof NotificationResponseSchema>;
 export const NotificationMutationResponseSchema = z.object({
   settings: NotificationSettingsSchema,
   tokenConfigured: z.boolean(),
+  lastTestAt: z.string().nullable(),
+  lastTestOk: z.boolean().nullable(),
   csrfToken: z.string().min(20),
 });
 export const NotificationTokenMutationResponseSchema = z.object({
   tokenConfigured: z.boolean(),
   csrfToken: z.string().min(20),
 });
-export const NotificationTestResponseSchema = z.object({ ok: z.boolean(), error: z.string().optional(), csrfToken: z.string().min(20) });
+export const NotificationTestResponseSchema = z.object({
+  ok: z.boolean(), error: z.string().optional(), lastTestAt: z.string().nullable(), lastTestOk: z.boolean().nullable(), csrfToken: z.string().min(20),
+});
 export const TelegramBotTokenSchema = z.string().trim().regex(/^\d{6,12}:[A-Za-z0-9_-]{10,256}$/);
 export const NotificationTokenInputSchema = z.object({ csrfToken: z.string().min(20).max(200), token: TelegramBotTokenSchema });
 

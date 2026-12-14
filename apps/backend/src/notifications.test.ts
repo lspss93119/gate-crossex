@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { openDatabase } from './database.js';
 import { MemoryCredentialVault, type CredentialVault } from './credential-vault.js';
-import { NotificationService } from './notifications.js';
+import { NotificationService, telegramFailureCode } from './notifications.js';
 import {
   buildAdlWarningMessage,
   buildLegGuardRecoveryMessage,
@@ -23,6 +23,72 @@ function setup() {
 afterEach(() => vi.useRealTimers());
 
 describe('NotificationService', () => {
+  it('maps Telegram status and description pairs to safe user-facing error codes', () => {
+    expect(telegramFailureCode(403, "Forbidden: bots can't send messages to bots")).toBe('telegram_chat_is_bot');
+    expect(telegramFailureCode(403, "Forbidden: the bot can't send messages to the bot")).toBe('telegram_chat_is_bot');
+    expect(telegramFailureCode(403, "Forbidden: bot can't initiate conversation with a user")).toBe('telegram_chat_not_started');
+    expect(telegramFailureCode(403, 'Forbidden: bot was blocked by the user')).toBe('telegram_chat_not_started');
+    expect(telegramFailureCode(403, 'Forbidden: user is deactivated')).toBe('telegram_chat_not_started');
+    expect(telegramFailureCode(400, 'Bad Request: chat not found')).toBe('telegram_chat_not_found');
+    expect(telegramFailureCode(401, 'Unauthorized')).toBe('telegram_token_invalid');
+    expect(telegramFailureCode(429, 'Too Many Requests')).toBe('notification_rate_limit_exceeded');
+    expect(telegramFailureCode(500, 'Internal Server Error')).toBe('telegram_http_500');
+  });
+
+  it('returns each mapped Telegram failure code through the mocked test sender', async () => {
+    const cases = [
+      [403, "Forbidden: bots can't send messages to bots", 'telegram_chat_is_bot'],
+      [403, "Forbidden: bot can't initiate conversation with a user", 'telegram_chat_not_started'],
+      [400, 'Bad Request: chat not found', 'telegram_chat_not_found'],
+      [401, 'Unauthorized', 'telegram_token_invalid'],
+    ] as const;
+    for (const [status, description, errorCode] of cases) {
+      const { database, vault } = setup();
+      await vault.set('telegram-bot-token', { apiKey: FAKE_TOKEN, apiSecret: 'telegram-bot-token' });
+      const service = new NotificationService(database, vault, {
+        fetch: vi.fn(async () => {
+          return new Response(JSON.stringify({ ok: false, description }), { status });
+        }),
+      });
+      await service.updateSettings({ ...service.settings(), chatId: '12345' });
+      await expect(service.sendTest()).resolves.toEqual({ ok: false, error: errorCode });
+      service.stop();
+      database.close();
+    }
+  });
+
+  it('rejects the bot numeric id as Chat ID without contacting Telegram', async () => {
+    const { database, vault } = setup();
+    await vault.set('telegram-bot-token', { apiKey: FAKE_TOKEN, apiSecret: 'telegram-bot-token' });
+    const fetcher = vi.fn();
+    const service = new NotificationService(database, vault, { fetch: fetcher });
+    await expect(service.updateSettings({ ...service.settings(), chatId: '123456' })).rejects.toMatchObject({ code: 'telegram_chat_is_bot' });
+    expect(fetcher).not.toHaveBeenCalled();
+    database.prepare('UPDATE notification_settings SET chat_id = ? WHERE singleton = 1').run('123456');
+    await expect(service.sendTest()).resolves.toMatchObject({ ok: false, error: 'telegram_chat_is_bot' });
+    expect(fetcher).not.toHaveBeenCalled();
+    service.stop();
+    database.close();
+  });
+
+  it('returns and records the last test result without exposing the token', async () => {
+    const { database, vault } = setup();
+    await vault.set('telegram-bot-token', { apiKey: FAKE_TOKEN, apiSecret: 'telegram-bot-token' });
+    const service = new NotificationService(database, vault, {
+      fetch: vi.fn(async () => new Response(JSON.stringify({ ok: false, description: 'Unauthorized' }), { status: 401 })),
+      now: () => 1_700_000_000_000,
+    });
+    await service.updateSettings({ ...service.settings(), chatId: '12345' });
+    const result = await service.sendTest();
+    expect(result).toEqual({ ok: false, error: 'telegram_token_invalid' });
+    const response = await service.response('csrf');
+    expect(response.lastTestOk).toBe(false);
+    expect(response.lastTestAt).toBe('2023-11-14T22:13:20.000Z');
+    expect(JSON.stringify(response)).not.toContain(FAKE_TOKEN);
+    service.stop();
+    database.close();
+  });
+
   it('is disabled by default and does not send', async () => {
     const { database, vault } = setup();
     const fetcher = vi.fn();
@@ -43,7 +109,7 @@ describe('NotificationService', () => {
       fetch: fetcher,
       logger: { warn: (details, message) => logs.push({ details, message }) },
     });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1' });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345' });
 
     expect(() => service.notify('leg_guard', 'group-1', '單腿')).not.toThrow();
     service.notify('leg_guard', 'group-1', '單腿重複');
@@ -59,7 +125,7 @@ describe('NotificationService', () => {
     const logs: string[] = [];
     const fetcher = vi.fn(async () => new Response(JSON.stringify({ ok: false, description: 'Unauthorized' }), { status: 401 }));
     const service = new NotificationService(database, vault, { fetch: fetcher, logger: { warn: (details, message) => logs.push(JSON.stringify({ details, message })) } });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1' });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345' });
     service.notify('leg_guard', '401', '測試');
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     expect(logs.join('\n')).toContain('401');
@@ -76,7 +142,7 @@ describe('NotificationService', () => {
     const logs: unknown[] = [];
     const fetcher = vi.fn(async () => new Response(JSON.stringify({ ok: false, description: `Too Many Requests ${FAKE_TOKEN}` }), { status: 429 }));
     const service = new NotificationService(database, vault, { fetch: fetcher, logger: { warn: (details, message) => logs.push({ details, message }) } });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1' });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345' });
     service.notify('leg_guard', '429', '測試');
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     expect(JSON.stringify(logs)).toContain('429');
@@ -112,7 +178,7 @@ describe('NotificationService', () => {
       fetch: fetcher, now: () => now,
       logger: { warn: (details, message) => logs.push({ details, message }) },
     });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1' });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345' });
     service.notify('leg_guard', 'adl:3', '第一次', 720);
     service.notify('leg_guard', 'adl:3', '重複');
     now = 721 * 60_000;
@@ -138,7 +204,7 @@ describe('NotificationService', () => {
     const service = new NotificationService(database, vault, {
       fetch: fetcher, logger: { warn: (details, message) => logs.push({ details, message }) },
     });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1' });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345' });
     service.notify('leg_guard', 'retry-me', '重試');
     await vi.advanceTimersByTimeAsync(0);
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -165,7 +231,7 @@ describe('NotificationService', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, description: 'Too Many Requests', parameters: { retry_after: 1 } }), { status: 429 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     const retryService = new NotificationService(first.database, first.vault, { fetch: retryFetcher });
-    retryService.updateSettings({ ...retryService.settings(), enabled: true, chatId: 'chat-1' });
+    await retryService.updateSettings({ ...retryService.settings(), enabled: true, chatId: '12345' });
     retryService.notify('leg_guard', '429-retry', '429');
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(30_000);
@@ -178,7 +244,7 @@ describe('NotificationService', () => {
     await second.vault.set('telegram-bot-token', { apiKey: FAKE_TOKEN, apiSecret: 'telegram-bot-token' });
     const unauthorizedFetcher = vi.fn(async () => new Response(JSON.stringify({ ok: false, description: 'Unauthorized' }), { status: 401 }));
     const unauthorizedService = new NotificationService(second.database, second.vault, { fetch: unauthorizedFetcher });
-    unauthorizedService.updateSettings({ ...unauthorizedService.settings(), enabled: true, chatId: 'chat-1' });
+    await unauthorizedService.updateSettings({ ...unauthorizedService.settings(), enabled: true, chatId: '12345' });
     unauthorizedService.notify('leg_guard', '401-no-retry', '401');
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(300_000);
@@ -214,7 +280,7 @@ describe('NotificationService', () => {
         leftQuantity: '1', rightQuantity: '1',
       }],
     });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1', fundingFlipCount: 3 });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345', fundingFlipCount: 3 });
     await service.evaluateFundingFlips();
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(30_000);
@@ -250,7 +316,7 @@ describe('NotificationService', () => {
         leftQuantity: '1', rightQuantity: '1',
       }],
     });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1', fundingFlipCount: 3 });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345', fundingFlipCount: 3 });
     await service.evaluateFundingFlips();
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     await service.evaluateFundingFlips();
@@ -275,7 +341,7 @@ describe('NotificationService', () => {
         leftQuantity: '1', rightQuantity: '1',
       }],
     });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1', fundingFlipCount: 3 });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345', fundingFlipCount: 3 });
     const base = 60 * 60_000;
     const insert = database.prepare('INSERT INTO funding_rate_history (symbol, funding_time, rate, fetched_at) VALUES (?, ?, ?, ?)');
     for (let i = 1; i <= 4; i += 1) {
@@ -329,7 +395,7 @@ describe('NotificationService', () => {
         leftQuantity: '1', rightQuantity: '1',
       }],
     });
-    service.updateSettings({ ...service.settings(), enabled: true, chatId: 'chat-1', fundingFlipCount: 3 });
+    await service.updateSettings({ ...service.settings(), enabled: true, chatId: '12345', fundingFlipCount: 3 });
     await service.evaluateFundingFlips();
     expect(loader).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));

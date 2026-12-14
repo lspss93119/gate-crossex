@@ -4,6 +4,7 @@ import {
   NotificationSettingsSchema,
   TelegramBotTokenSchema,
   NotificationTypeSchema,
+  TelegramChatIdSchema,
   type HedgeGroup,
   type NotificationSettings,
   type NotificationType,
@@ -61,6 +62,27 @@ const RETRY_BACKOFF_MS = [30_000, 120_000] as const;
 export interface NotificationSendResult {
   ok: boolean;
   error?: string;
+}
+
+export class NotificationConfigurationError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = 'NotificationConfigurationError';
+  }
+}
+
+export function telegramFailureCode(status: number, description: string): string {
+  const normalized = description.toLowerCase();
+  if (status === 401) return 'telegram_token_invalid';
+  if (status === 429) return 'notification_rate_limit_exceeded';
+  if (status === 403 && /(?:bots?\s+can't|cannot)\s+send\s+messages\s+to\s+(?:the\s+)?bots?/i.test(normalized)) {
+    return 'telegram_chat_is_bot';
+  }
+  if (status === 403 && /bot\s+can't\s+initiate\s+conversation|bot\s+was\s+blocked\s+by\s+the\s+user|user\s+is\s+deactivated/i.test(normalized)) {
+    return 'telegram_chat_not_started';
+  }
+  if (status === 400 && /chat\s+not\s+found/i.test(normalized)) return 'telegram_chat_not_found';
+  return `telegram_http_${status}`;
 }
 
 export interface NotificationServiceOptions {
@@ -144,6 +166,8 @@ export class NotificationService {
   private readonly getOpenGroups: () => HedgeGroup[];
   private fundingHistoryLoader: ((symbols: readonly string[]) => Promise<unknown>) | null;
   private readonly allowMemoryTestVault: boolean;
+  private lastTestAt: string | null = null;
+  private lastTestOk: boolean | null = null;
   private readonly dedupe = new Map<string, number>();
   private readonly pendingDedupe = new Set<string>();
   private readonly negativeFundingGroups = new Set<string>();
@@ -178,8 +202,8 @@ export class NotificationService {
     return rowToSettings(row);
   }
 
-  async response(csrfToken: string): Promise<{ settings: NotificationSettings; tokenConfigured: boolean; csrfToken: string }> {
-    return { settings: this.settings(), tokenConfigured: await this.tokenConfigured(), csrfToken };
+  async response(csrfToken: string): Promise<{ settings: NotificationSettings; tokenConfigured: boolean; lastTestAt: string | null; lastTestOk: boolean | null; csrfToken: string }> {
+    return { settings: this.settings(), tokenConfigured: await this.tokenConfigured(), lastTestAt: this.lastTestAt, lastTestOk: this.lastTestOk, csrfToken };
   }
 
   async tokenConfigured(): Promise<boolean> {
@@ -187,8 +211,10 @@ export class NotificationService {
     return Boolean(credentials?.apiKey);
   }
 
-  updateSettings(input: NotificationSettings): NotificationSettings {
+  async updateSettings(input: NotificationSettings): Promise<NotificationSettings> {
     const settings = NotificationSettingsSchema.parse(input);
+    this.validateChatIdFormat(settings.chatId);
+    await this.validateBotChatId(settings.chatId);
     this.database.prepare(`
       UPDATE notification_settings SET enabled = ?, chat_id = ?, leg_guard = ?, fills_strategy = ?,
         funding_flip = ?, scanner_hit = ?, exit_rule = ?, dedupe_minutes = ?, funding_flip_count = ?,
@@ -200,6 +226,17 @@ export class NotificationService {
       new Date(this.now()).toISOString(),
     );
     return settings;
+  }
+
+  private validateChatIdFormat(chatId: string | null): void {
+    if (chatId && !TelegramChatIdSchema.safeParse(chatId).success) throw new NotificationConfigurationError('telegram_chat_id_invalid');
+  }
+
+  private async validateBotChatId(chatId: string | null): Promise<void> {
+    if (!chatId) return;
+    const token = (await this.credentialVault.get(TELEGRAM_CREDENTIAL_PROFILE))?.apiKey;
+    const botId = token?.split(':', 1)[0];
+    if (botId && chatId.trim() === botId) throw new NotificationConfigurationError('telegram_chat_is_bot');
   }
 
   async setToken(token: string): Promise<void> {
@@ -249,12 +286,25 @@ export class NotificationService {
 
   async sendTest(): Promise<NotificationSendResult> {
     const settings = this.settings();
-    if (!settings.chatId) return { ok: false, error: 'notification_chat_id_missing' };
-    if (!(await this.tokenConfigured())) return { ok: false, error: 'telegram_token_missing' };
-    return await new Promise<NotificationSendResult>((resolve) => {
+    if (!settings.chatId) return this.finishTest({ ok: false, error: 'notification_chat_id_missing' });
+    try {
+      this.validateChatIdFormat(settings.chatId);
+      await this.validateBotChatId(settings.chatId);
+    } catch (error) {
+      return this.finishTest({ ok: false, error: error instanceof NotificationConfigurationError ? error.code : 'telegram_network_error' });
+    }
+    if (!(await this.tokenConfigured())) return this.finishTest({ ok: false, error: 'telegram_token_missing' });
+    const result = await new Promise<NotificationSendResult>((resolve) => {
       const accepted = this.enqueue({ type: 'test', text: TELEGRAM_TEST_MESSAGE, attempts: 0, resolve });
       if (!accepted) resolve({ ok: false, error: 'notification_rate_limit_exceeded' });
     });
+    return this.finishTest(result);
+  }
+
+  private finishTest(result: NotificationSendResult): NotificationSendResult {
+    this.lastTestAt = new Date(this.now()).toISOString();
+    this.lastTestOk = result.ok;
+    return result;
   }
 
   /** Load settled funding history for held symbols (via the cached loader), then evaluate it. */
@@ -437,7 +487,7 @@ export class NotificationService {
         const retryAfter = Number(payload.parameters?.retry_after);
         return {
           ok: false,
-          error: `telegram_http_${response.status}`,
+          error: telegramFailureCode(response.status, description),
           retryable: response.status === 429 || response.status >= 500,
           ...(Number.isFinite(retryAfter) && retryAfter >= 0 ? { retryAfterMs: retryAfter * 1_000 } : {}),
         };

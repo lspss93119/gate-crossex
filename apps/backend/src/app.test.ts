@@ -2549,7 +2549,7 @@ describe('local backend', () => {
     expect(missingCsrf.statusCode).toBe(403);
     const saved = await app.inject({
       method: 'PATCH', url: '/api/notifications/settings', headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'update-notification-settings' },
-      payload: { ...initial.json().settings, enabled: true, chatId: 'chat-1', csrfToken },
+      payload: { ...initial.json().settings, enabled: true, chatId: '12345', csrfToken },
     });
     expect(saved.statusCode).toBe(200);
     const tokenResponse = await app.inject({ method: 'GET', url: '/api/notifications', headers: host });

@@ -81,7 +81,7 @@ import { TradingRuntime, TradingRuntimeError, unresolvedOrderDetails } from './t
 import { CrossExPrivateStream } from './private-stream.js';
 import { LivePortfolioStore, type LivePortfolioSnapshot } from './live-portfolio.js';
 import { LegGuardService } from './leg-guard.js';
-import { NotificationService, TELEGRAM_CREDENTIAL_PROFILE, TelegramTokenStorageError } from './notifications.js';
+import { NotificationConfigurationError, NotificationService, TELEGRAM_CREDENTIAL_PROFILE, TelegramTokenStorageError } from './notifications.js';
 import {
   buildAdlWarningMessage,
   buildLegGuardFlattenMessage,
@@ -1844,11 +1844,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       fundingFlipCount: parsed.data.fundingFlipCount,
     };
     try {
-      const saved = notificationService!.updateSettings(settings);
+      const saved = await notificationService!.updateSettings(settings);
       addAuditEvent(database, 'notification_settings_changed', settings);
       return await notificationService!.response(csrfTokens.issue()).then((response) => ({ ...response, settings: saved }));
-    } catch {
-      return notificationMutationError(reply, 500, 'notification_settings_update_failed');
+    } catch (error) {
+      const code = error instanceof NotificationConfigurationError ? error.code : 'notification_settings_update_failed';
+      return notificationMutationError(reply, error instanceof NotificationConfigurationError ? 400 : 500, code);
     }
   });
 
@@ -1903,7 +1904,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     try {
       const result = await notificationService!.sendTest();
       addAuditEvent(database, 'notification_test_requested', { ok: result.ok, error: result.error ?? null });
-      return { ...result, csrfToken: csrfTokens.issue() };
+      const notification = await notificationService!.response(csrfTokens.issue());
+      return { ...result, lastTestAt: notification.lastTestAt, lastTestOk: notification.lastTestOk, csrfToken: notification.csrfToken };
     } catch {
       return notificationMutationError(reply, 500, 'notification_test_failed');
     }
