@@ -20,6 +20,11 @@ function freshness(overrides: Partial<ScannerResponse['dataFreshness'][number]> 
 }
 
 describe('scanner page helpers', () => {
+  it('uses the compact, plain-language header copy', () => {
+    expect(t('scanner_readonly_chip')).toBe('只读');
+    expect(t('scanner_description_short')).toBe('比较各交易所同一合约的资金费率收益，只读、不会下单。');
+  });
+
   it('sorts by verdict rank then estimated net by default, and supports clickable columns', () => {
     const rows = [row({ verdict: '观察', estimatedNet7d: 0.3 }), row({ verdict: '可开', estimatedNet7d: 0.1 }), row({ verdict: '等价差', estimatedNet7d: 0.2 }), row({ verdict: '可开', estimatedNet7d: 0.4 })];
     expect(sortScannerResults(rows).map((item) => item.estimatedNet7d)).toEqual([0.4, 0.1, 0.2, 0.3]);
