@@ -167,7 +167,8 @@ const FundingRankingRequestSchema = z.object({
   durationDays: z.union([z.literal(1), z.literal(7), z.literal(30)]),
 });
 const FundingHistorySeriesRequestSchema = z.object({
-  symbols: z.array(z.string().regex(CROSSEX_FUTURE_SYMBOL)).min(1).max(7),
+  // One asset across every venue: follows the venue list so adding a venue cannot break the page.
+  symbols: z.array(z.string().regex(CROSSEX_FUTURE_SYMBOL)).min(1).max(CATALOG_VENUES.length),
   durationDays: z.union([z.literal(1), z.literal(7), z.literal(30)]),
 });
 
