@@ -1717,6 +1717,15 @@ describe('local backend', () => {
     });
     expect(publicMarketGateway.fundingHistoryQueryCount).toBe(1);
 
+    // An asset listed on all eight venues must pass validation (404: the test catalog only has Gate).
+    const everyVenue = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'KRAKEN', 'HYPERLIQUID', 'DERIBIT', 'LIGHTER']
+      .map((venue) => `${venue}_FUTURE_BTC_USD`);
+    for (const [symbols, statusCode] of [[everyVenue, 404], [[...everyVenue, 'GATE_FUTURE_BTC_USDT'], 400]] as const) {
+      expect((await app.inject({
+        method: 'POST', url: '/api/markets/funding-history/series', headers, payload: { symbols, durationDays: 30 },
+      })).statusCode).toBe(statusCode);
+    }
+
     const unknown = await app.inject({
       method: 'POST',
       url: '/api/markets/funding-history',

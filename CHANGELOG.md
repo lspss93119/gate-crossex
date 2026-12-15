@@ -17,6 +17,7 @@ All notable changes to Gate CrossEx are documented in this file.
 
 ### Fixed
 
+- The funding history page was empty for assets listed on all eight venues (such as BTC) because the request was limited to seven contracts.
 - Leg guard now also covers an opening where only the first leg filled, including one that was paused or stopped (for example after three failed hedge attempts) before both legs were ever seen. It warns while the strategy is filling, and treats the exposure as single-leg when the strategy has ended or five minutes pass without a hedge. An unbound group stays unbound until its strategy fills again, and the leftover group of an older, closed trade no longer blocks a new one on the same contract.
 - The portfolio store no longer drops open positions when Gate's private push reports `position_side: NONE` (seen around hourly funding settlement); only an explicit zero quantity closes a position, and sideless pushes trigger a REST check.
 - A leg missing, imbalanced or in the wrong direction only on the private push now waits for a REST snapshot before it counts as single-leg (LIQ/ADL events still escalate at once; after 2 minutes without REST it escalates anyway). Grace ends are re-checked on a timer, confirmed single legs are latched until REST shows balanced legs, and unbound groups are removed from open pages.
