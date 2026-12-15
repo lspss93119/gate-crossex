@@ -148,7 +148,7 @@ export function TelegramSettingsDialog({ notification, onClose, onChanged }: Tel
     ? t('Last test') + ': ' + new Date(current.lastTestAt).toLocaleString() + ' · ' + t(current.lastTestOk ? 'Success' : 'Failed')
     : t('No test sent yet');
   const canUseTelegram = current.tokenConfigured && Boolean(current.settings.chatId);
-  const toggle = (key: 'enabled' | 'legGuard' | 'fillsStrategy' | 'fundingFlip') => {
+  const toggle = (key: 'enabled' | 'legGuard' | 'fillsStrategy' | 'fundingFlip' | 'scannerHit') => {
     void saveSettingsPatch({ [key]: !current.settings[key] });
   };
 
@@ -187,9 +187,9 @@ export function TelegramSettingsDialog({ notification, onClose, onChanged }: Tel
           ['legGuard', 'Leg-guard alerts', 'Single-leg, auto-flatten, recovery and ADL alerts.'],
           ['fillsStrategy', 'Fills and strategy alerts', 'Finished, failed, paused strategies and manual fills.'],
           ['fundingFlip', 'Funding flip alerts', 'A negative net funding flip after consecutive settlements.'],
-          ['scannerHit', 'Scanner hits', 'Reserved for a later stage.', true],
+          ['scannerHit', 'Scanner hits', 'Scanner opportunities that pass all checks.'],
           ['exitRule', 'Exit rules', 'Reserved for a later stage.', true],
-        ] as const).map(([key, label, description, reserved]) => <div className={'telegram-toggle-row' + (reserved ? ' reserved' : '')} key={key}><div><strong>{t(label)}</strong><small>{reserved ? t('Available in a later stage') : t(description)}</small></div><label className="preference-switch"><input type="checkbox" checked={reserved ? false : settings[key]} disabled={reserved || busy !== null || !canUseTelegram} onChange={() => { if (!reserved) toggle(key as 'legGuard' | 'fillsStrategy' | 'fundingFlip'); }} aria-label={t(label)} /><i /></label></div>)}
+        ] as const).map(([key, label, description, reserved = false]) => <div className={'telegram-toggle-row' + (reserved ? ' reserved' : '')} key={key}><div><strong>{t(label)}</strong><small>{reserved ? t('Available in a later stage') : t(description)}</small></div><label className="preference-switch"><input type="checkbox" checked={reserved ? false : settings[key]} disabled={reserved || busy !== null || !canUseTelegram} onChange={() => { if (!reserved) toggle(key as 'legGuard' | 'fillsStrategy' | 'fundingFlip' | 'scannerHit'); }} aria-label={t(label)} /><i /></label></div>)}
         {settingsError && <p className="telegram-inline-error" role="alert">{t(settingsError)}</p>}
       </section>
       <section className="telegram-advanced">

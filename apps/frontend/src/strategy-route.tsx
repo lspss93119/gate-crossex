@@ -434,8 +434,8 @@ export function StrategyView({ mode, prefill, marketSnapshot, catalog, fees, str
   // the high-rate (short) venue on A and the low-rate (long) venue on B.
   const [leftExchangeId, setLeftExchangeId] = useState<string>(prefill?.shortVenue ?? 'binance');
   const [rightExchangeId, setRightExchangeId] = useState<string>(prefill?.longVenue ?? 'okx');
-  const [executionMethod, setExecutionMethod] = useState<'Taker–Taker' | 'Maker–Taker'>('Taker–Taker');
-  const [makerLeg, setMakerLeg] = useState<'left' | 'right'>('left');
+  const [executionMethod, setExecutionMethod] = useState<'Taker–Taker' | 'Maker–Taker'>(prefill?.executionMethod ?? 'Taker–Taker');
+  const [makerLeg, setMakerLeg] = useState<'left' | 'right'>(prefill?.makerLeg ?? 'left');
   const [amount, setAmount] = useState('');
   const [positionOrderQuantity, setPositionOrderQuantity] = useState('');
   const [threshold, setThreshold] = useState('0');

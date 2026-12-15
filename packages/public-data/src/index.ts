@@ -13,6 +13,9 @@ const BinancePremiumSchema = z.object({
   nextFundingTime: z.number(),
   time: z.number(),
 });
+const BinanceOpenInterestSchema = z.object({
+  symbol: z.string(), openInterest: z.union([z.string(), z.number()]), time: z.number().optional(),
+});
 const GateTickerSchema = z.array(z.object({
   last: z.string(),
   funding_rate_indicative: z.string(),
@@ -105,7 +108,9 @@ const BinanceFundingHistoryRowSchema = z.object({
   fundingRate: numeric, fundingTime: numeric,
 });
 const OkxFundingHistoryRowSchema = z.object({
-  fundingRate: numeric, realizedRate: numeric.optional(), fundingTime: numeric,
+  // OKX USDC perpetuals can omit realizedRate (or return null) while a settlement is
+  // pending; the realized rate is absent in that row, so fall back to fundingRate.
+  fundingRate: numeric.nullable().optional(), realizedRate: numeric.nullable().optional(), fundingTime: numeric.nullable().optional(),
 });
 const BybitFundingHistorySchema = z.object({
   retCode: z.number(),
@@ -326,6 +331,8 @@ export interface PublicMarketDataGateway {
   queryContractSizes?(venue: 'GATE' | 'OKX'): Promise<VenueContractSize[]>;
   /** Optional bulk funding/open-interest stats for every perpetual a venue lists. */
   queryVenueFundingStats?(venue: FundingStatVenue): Promise<VenueFundingStat[]>;
+  /** Binance's public bulk ticker omits OI; this is the per-symbol public fallback. */
+  queryOpenInterestValue?(crossExSymbol: string): Promise<string | null>;
   /** Optional realized funding history for one CrossEx perpetual symbol. */
   queryFundingHistory?(crossExSymbol: string, startTime: number, endTime: number, signal?: AbortSignal): Promise<FundingRatePoint[]>;
 }
@@ -923,6 +930,21 @@ export class VenuePublicMarketDataClient implements PublicMarketDataGateway {
     if (venue === 'HYPERLIQUID') return this.queryHyperliquidFundingStats();
     if (venue === 'LIGHTER') return this.queryLighterFundingStats();
     return this.queryDeribitFundingStats();
+  }
+
+  async queryOpenInterestValue(crossExSymbol: string): Promise<string | null> {
+    const symbol = parseCrossExFutureSymbol(crossExSymbol);
+    if (symbol.venue !== 'BINANCE' || !['USDT', 'USDC'].includes(symbol.quote)) {
+      throw new PublicMarketDataError('UNSUPPORTED_OPEN_INTEREST_SYMBOL');
+    }
+    const venueSymbol = `${symbol.base}${symbol.quote}`;
+    const [openInterestPayload, premiumPayload] = await Promise.all([
+      fetchJson(this.fetchImplementation, `https://fapi.binance.com/fapi/v1/openInterest?symbol=${encodeURIComponent(venueSymbol)}`, 1_000_000),
+      fetchJson(this.fetchImplementation, `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(venueSymbol)}`, 1_000_000),
+    ]);
+    const openInterest = parsePayload(BinanceOpenInterestSchema, openInterestPayload);
+    const premium = parsePayload(BinancePremiumSchema, premiumPayload);
+    return positiveProduct(finiteNumber(openInterest.openInterest), finiteNumber(premium.markPrice));
   }
 
   async queryFundingHistory(crossExSymbol: string, startTime: number, endTime: number, signal?: AbortSignal): Promise<FundingRatePoint[]> {

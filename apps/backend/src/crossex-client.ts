@@ -77,6 +77,7 @@ const GateSymbolSchema = z.object({
   exchange_type: z.string(),
   business_type: z.string(),
   state: z.string(),
+  support_cross: z.union([z.boolean(), z.number(), z.string()]).optional(),
   min_size: z.string(),
   min_notional: z.string().nullable(),
   lot_size: z.string(),

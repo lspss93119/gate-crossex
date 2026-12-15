@@ -46,12 +46,13 @@ const FundingDetailView = lazy(() => import('./funding-route.js').then((module) 
 const FundingRatesView = lazy(() => import('./funding-route.js').then((module) => ({ default: module.FundingRatesView })));
 const PortfolioView = lazy(() => import('./portfolio-route.js').then((module) => ({ default: module.PortfolioView })));
 const FeeComparisonView = lazy(() => import('./fee-comparison-route.js').then((module) => ({ default: module.FeeComparisonView })));
+const ScannerView = lazy(() => import('./scanner-route.js').then((module) => ({ default: module.ScannerView })));
 const SOURCE_CODE_URL = 'https://github.com/your-quantguy/gate-crossex';
 const LICENSE_URL = `${SOURCE_CODE_URL}/blob/main/LICENSE`;
 const RELEASE_VERSION = `v${import.meta.env.VITE_APP_VERSION}`;
 
-type Workspace = 'Trade' | 'Strategy' | 'Funding Rates' | 'Portfolio' | 'Trading Fees';
-type NavigationLabel = Workspace | 'Boros by Pendle';
+type Workspace = 'Trade' | 'Strategy' | 'Funding Rates' | 'Scanner' | 'Portfolio' | 'Trading Fees';
+type NavigationLabel = Workspace | 'Opportunity Scanner' | 'Boros by Pendle';
 type StrategyKind = StrategyRouteKind;
 /** Matches the backend's market-catalog freshness window; switches inside it reuse client state. */
 const CATALOG_CLIENT_REFRESH_MS = 5 * 60_000;
@@ -62,6 +63,7 @@ const navItems: { label: NavigationLabel; glyph: string }[] = [
   { label: 'Trade', glyph: '⌁' },
   { label: 'Strategy', glyph: '⇄' },
   { label: 'Funding Rates', glyph: '%' },
+  { label: 'Opportunity Scanner', glyph: '◎' },
   { label: 'Boros by Pendle', glyph: '◐' },
 ];
 
@@ -1090,6 +1092,7 @@ function App() {
     if (workspace === 'Funding Rates') return fundingDetailAsset
       ? <FundingDetailView asset={fundingDetailAsset} fundingOverview={fundingOverview} onFundingOverview={setFundingOverview} onBack={() => navigate({ workspace: 'Funding Rates', asset: null })} />
       : <FundingRatesView metric={fundingMetric} onMetricChange={setFundingMetric} marketSnapshot={marketSnapshot} onMarketFallback={refreshMarketSnapshot} onOpenAsset={openFundingDetail} onOpenStrategy={openFundingStrategy} fundingOverview={fundingOverview} onFundingOverview={setFundingOverview} fundingHistoryCache={fundingHistoryCache} onFundingHistoryEntries={mergeFundingHistory} />;
+    if (workspace === 'Scanner') return <ScannerView onOpenStrategy={openFundingStrategy} />;
     if (workspace === 'Portfolio') return <PortfolioView key={connection?.activeProfileId ?? 'no-active-account'} tradingSnapshot={tradingSnapshot} balances={balances} portfolio={authenticatedPortfolio} accountStream={accountStream} tradingMode={tradingMode} legGuardGroups={legGuardGroups} onOpenModeDialog={openModeDialog} onRefresh={refreshAuthenticatedPortfolio} />;
     if (workspace === 'Trading Fees') return <FeeComparisonView catalog={availableCatalog} marketSnapshot={marketSnapshot} favorites={favorites} fees={fees} feesReady={feesReady} error={feesError} onRefresh={refreshFees} />;
     return null;
@@ -1303,6 +1306,8 @@ function App() {
               ? { workspace: 'Strategy', strategyKind: 'boros' }
             : item.label === 'Funding Rates'
               ? { workspace: 'Funding Rates', asset: null }
+            : item.label === 'Opportunity Scanner'
+              ? { workspace: 'Scanner' }
               : { workspace: 'Portfolio' });
         }}><TopbarNavigationContent label={item.label} glyph={item.glyph} iconSrc={item.label === 'Boros by Pendle' ? borosMark : undefined} /></button>)}
         <div className="nav-strategy nav-more" ref={moreNavRef}>

@@ -6,6 +6,16 @@ function response(payload: unknown): Promise<Response> {
 }
 
 describe('venue public market data client', () => {
+  it('hydrates Binance per-symbol open interest from public OI and mark price endpoints', async () => {
+    const fetchMock = vi.fn((url: string | URL | Request) => String(url).includes('/openInterest?')
+      ? response({ symbol: 'BTCUSDT', openInterest: '2.5', time: 1_783_703_477_021 })
+      : response({ markPrice: '64000', indexPrice: '64000', lastFundingRate: '0.0001', nextFundingTime: 1_783_728_000_000, time: 1_783_703_462_000 }));
+    const client = new VenuePublicMarketDataClient(fetchMock as typeof fetch);
+
+    await expect(client.queryOpenInterestValue('BINANCE_FUTURE_BTC_USDT')).resolves.toBe('160000');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('normalizes Binance book, mark, index, and funding data without credentials', async () => {
     const fetchMock = vi.fn((url: string | URL | Request, init?: RequestInit) => {
       expect(new Headers(init?.headers).has('KEY')).toBe(false);
@@ -389,6 +399,20 @@ describe('realized funding history', () => {
       expect.stringContaining('PF_XBTUSD'),
       expect.stringContaining('SOL_USDC-PERPETUAL'),
     ]));
+  });
+
+  it('accepts the sparse funding-rate rows returned by OKX USDC perpetuals', async () => {
+    const fetchMock = vi.fn(() => response({
+      code: '0', msg: '', data: [
+        { fundingRate: '0.0001', fundingTime: '4000' },
+        { fundingRate: null, realizedRate: '-0.00003', fundingTime: '8000' },
+      ],
+    }));
+    const client = new VenuePublicMarketDataClient(fetchMock as typeof fetch);
+    await expect(client.queryFundingHistory('OKX_FUTURE_BTC_USDC', 1_000, 10_000)).resolves.toEqual([
+      { timestamp: 4_000, rate: '0.0001' },
+      { timestamp: 8_000, rate: '-0.00003' },
+    ]);
   });
 
   it('signs Lighter hourly settlements by paying side and walks back overflowing windows', async () => {

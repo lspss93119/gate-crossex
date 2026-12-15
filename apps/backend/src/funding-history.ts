@@ -12,11 +12,13 @@ import {
   pruneFundingRateHistory,
   readFundingHistoryCoverage,
   readFundingRateHistory,
+  readScannerDataFailure,
   recordFundingHistoryFailure,
   replaceFundingHistoryRange,
 } from './repositories.js';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60_000;
+const MAX_SCANNER_HISTORY_MS = 45 * 24 * 60 * 60_000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60_000;
 const ONE_DAY_MS = 24 * 60 * 60_000;
 const DEFAULT_FRESH_MS = 15 * 60_000;
@@ -219,6 +221,53 @@ export class FundingHistoryService {
     symbols: readonly string[],
     durationMs: number,
   ): Promise<FundingHistorySeriesResponse> {
+    return await this.loadSeriesWindow(symbols, durationMs, THIRTY_DAYS_MS);
+  }
+
+  /**
+   * Scanner-only series loader. Public chart routes intentionally remain capped at 30 days;
+   * scanner coverage needs requiredDataDays + two days of settlement slack and may use at most
+   * 45 days so a venue's native settlement interval does not manufacture a short-history result.
+   */
+  async loadScannerSeries(
+    symbols: readonly string[],
+    durationMs: number,
+  ): Promise<FundingHistorySeriesResponse> {
+    return await this.loadSeriesWindow(symbols, durationMs, MAX_SCANNER_HISTORY_MS);
+  }
+
+  /** Compute-only scanner read. It never touches the recent set or schedules a network request. */
+  readScannerSeries(
+    symbols: readonly string[],
+    durationMs: number,
+  ): FundingHistorySeriesResponse {
+    const endTime = this.now();
+    const windowMs = Math.min(durationMs, MAX_SCANNER_HISTORY_MS);
+    const from = endTime - windowMs;
+    return {
+      entries: [...new Set(symbols)].map((symbol) => {
+        const coverage = readFundingHistoryCoverage(this.database, symbol);
+        const failure = readScannerDataFailure(this.database, symbol, 'funding');
+        const points = readFundingRateHistory(this.database, symbol, from, endTime);
+        return {
+          symbol,
+          status: coverage ? 'ok' as const : 'unavailable' as const,
+          points,
+          fetchedAt: coverage?.lastSuccessAt ?? new Date(endTime).toISOString(),
+          ...(coverage?.lastErrorCode || failure ? { unavailableReason: 'data_unavailable' } : {}),
+        };
+      }),
+      from,
+      to: endTime,
+      fetchedAt: new Date(endTime).toISOString(),
+    };
+  }
+
+  private async loadSeriesWindow(
+    symbols: readonly string[],
+    durationMs: number,
+    maximumWindowMs: number,
+  ): Promise<FundingHistorySeriesResponse> {
     this.pruneIfNeeded();
     const uniqueSymbols = [...new Set(symbols)];
     if (uniqueSymbols.length > this.maxRequestSymbols) {
@@ -227,10 +276,11 @@ export class FundingHistoryService {
     for (const symbol of uniqueSymbols) this.touchSymbol(symbol);
     // Unlike matrix totals, charts must not render a stale tail and then remain stale for the
     // lifetime of the page. Wait for any required tail refresh before reading the raw points.
+    const windowMs = Math.min(durationMs, maximumWindowMs);
     const entries = await Promise.all(uniqueSymbols.map(async (symbol) =>
-      await this.loadFresh(symbol, durationMs)));
+      await this.loadFresh(symbol, windowMs, windowMs)));
     const to = this.now();
-    const from = to - Math.min(durationMs, THIRTY_DAYS_MS);
+    const from = to - windowMs;
     return {
       entries: entries.map((entry) => ({
         symbol: entry.symbol,
@@ -300,17 +350,17 @@ export class FundingHistoryService {
     return this.refresh(symbol, requiredWindowMs);
   }
 
-  private async loadFresh(symbol: string, requiredWindowMs: number): Promise<FundingHistoryEntry> {
+  private async loadFresh(symbol: string, requiredWindowMs: number, displayWindowMs = THIRTY_DAYS_MS): Promise<FundingHistoryEntry> {
     const endTime = this.now();
     const coverage = readFundingHistoryCoverage(this.database, symbol);
     const coversWindow = coverage !== null && coverage.coveredFrom <= endTime - requiredWindowMs;
     const tailIsFresh = coverage !== null && coverage.coveredTo >= endTime - this.freshMs;
-    if (coversWindow && tailIsFresh) return this.readEntry(symbol, endTime, requiredWindowMs);
+    if (coversWindow && tailIsFresh) return this.readEntry(symbol, endTime, requiredWindowMs, displayWindowMs);
     if ((this.failures.get(symbol)?.until ?? 0) > endTime) {
-      return this.readEntry(symbol, endTime, requiredWindowMs);
+      return this.readEntry(symbol, endTime, requiredWindowMs, displayWindowMs);
     }
     await this.refresh(symbol, requiredWindowMs);
-    return this.readEntry(symbol, this.now(), requiredWindowMs);
+    return this.readEntry(symbol, this.now(), requiredWindowMs, displayWindowMs);
   }
 
   private refresh(symbol: string, requiredWindowMs: number): Promise<FundingHistoryEntry> {
@@ -458,8 +508,8 @@ export class FundingHistoryService {
     }
   }
 
-  private readEntry(symbol: string, endTime: number, requiredWindowMs: number): FundingHistoryEntry {
-    const startTime = endTime - THIRTY_DAYS_MS;
+  private readEntry(symbol: string, endTime: number, requiredWindowMs: number, displayWindowMs = THIRTY_DAYS_MS): FundingHistoryEntry {
+    const startTime = endTime - displayWindowMs;
     const coverage = readFundingHistoryCoverage(this.database, symbol);
     const hasRequiredWindow = coverage !== null && coverage.coveredFrom <= endTime - requiredWindowMs;
     if (!hasRequiredWindow) {

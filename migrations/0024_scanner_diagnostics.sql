@@ -1,0 +1,2 @@
+-- Scanner diagnostics are additive so an already-applied unreleased 0023 remains checksum-safe.
+-- @ensure-column scanner_runs diagnostics_json TEXT NOT NULL DEFAULT ''

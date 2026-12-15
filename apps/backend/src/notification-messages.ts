@@ -135,4 +135,11 @@ export function buildFundingFlipMessage(input: { asset: string; netPerHour: stri
   return `資金費率轉為支付：${assetDisplayName(input.asset)} 對沖組每小時淨資金費率 ${percentPerHour}，連續 ${input.count} 次結算為負。建議檢查兩邊費率並評估是否繼續持有。`;
 }
 
+export function buildScannerHitMessage(input: {
+  asset: string; shortVenue: string; longVenue: string; realized24h: number; realized7d: number; estimatedNet7d: number;
+}): string {
+  const percent = (value: number) => `${(value * 100).toFixed(2)}%`;
+  return `掃描器：${assetDisplayName(input.asset)} 可開 — ${input.shortVenue} 空 / ${input.longVenue} 多，24H 實收 ${percent(input.realized24h)}，7D ${percent(input.realized7d)}，預估 7 天淨收益 ${percent(input.estimatedNet7d)}。建議到策略頁確認後再開倉。`;
+}
+
 export const TELEGRAM_TEST_MESSAGE = 'Gate CrossEx Telegram 通知測試：連線正常。';

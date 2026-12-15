@@ -22,7 +22,7 @@ function render(notification: NotificationResponse): string {
 }
 
 describe('TelegramSettingsDialog', () => {
-  it('shows the guided steps and keeps reserved event types off and disabled', () => {
+  it('shows the guided steps and keeps only exit rules reserved', () => {
     const html = render(base);
     expect(html).toContain('Set up Telegram notifications');
     expect(html).toContain('Bot token');
@@ -30,7 +30,7 @@ describe('TelegramSettingsDialog', () => {
     expect(html).toContain('Send a test message');
     expect(html).toContain('Scanner hits');
     expect(html).toContain('Exit rules');
-    expect(html).toMatch(/Scanner hits[\s\S]*?type="checkbox" disabled=""/);
+    expect(html).toMatch(/<div class="telegram-toggle-row"><div><strong>Scanner hits/);
     expect(html).toMatch(/Exit rules[\s\S]*?type="checkbox" disabled=""/);
   });
 
