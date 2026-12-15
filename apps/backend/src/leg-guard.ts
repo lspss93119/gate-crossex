@@ -358,6 +358,8 @@ export class LegGuardService {
   private readonly orderAttributes = new Map<string, string>();
   /** Non-LIQ reductions wait for the REST refresh triggered by the push. */
   private readonly pendingExternalReasons = new Map<string, PendingExternalReason>();
+  /** Single legs whose flatten was held back (stream down / not live); retried once that clears. */
+  private readonly flattenDeferred = new Set<string>();
   /** LIQ evidence that arrived while data was unavailable; applied at the next usable evaluation. */
   private readonly pendingLiquidations = new Map<string, { reason: string; symbol: string; orderId: string | null }>();
   private readonly externalConfirmationTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -483,6 +485,7 @@ export class LegGuardService {
     this.latestEvaluation.delete(id);
     this.pendingExternalReasons.delete(id);
     this.pendingLiquidations.delete(id);
+    this.flattenDeferred.delete(id);
     this.expiredExternalWarnings.delete(id);
     const externalTimer = this.externalConfirmationTimers.get(id);
     if (externalTimer) clearTimeout(externalTimer);
@@ -865,7 +868,21 @@ export class LegGuardService {
       if (result.dataAvailable && source === 'websocket' && result.mismatchSince !== null) this.requestConfirmation();
       for (const listener of [...this.listeners]) listener(updated);
       if (!result.dataAvailable) continue;
-      if (result.status === this.lastAlertStatus.get(group.id)) continue;
+      if (result.status !== 'single_leg') this.flattenDeferred.delete(group.id);
+      if (result.status === this.lastAlertStatus.get(group.id)) {
+        // The alert is not repeated, but a flatten held back while the stream was down or the
+        // terminal was locked is retried as soon as both are back.
+        if (result.status === 'single_leg'
+          && this.flattenDeferred.has(group.id)
+          && this.streamState === 'live'
+          && this.snapshotMeta.completeSnapshot
+          && this.options.tradingSession?.liveTradingEnabled
+          && !this.groupQueues.has(group.id)) {
+          this.flattenDeferred.delete(group.id);
+          this.enqueueGroupEffect(group, result);
+        }
+        continue;
+      }
       this.lastAlertStatus.set(group.id, result.status);
       const alert = {
         ...result,
@@ -1203,8 +1220,11 @@ export class LegGuardService {
       let cumulativeExecuted = new Decimal(0);
       for (let attempt = 0; attempt < settings.maxAttempts; attempt += 1) {
         const group = this.getGroup(groupId);
-        if (!group.autoFlattenEnabled || !this.options.tradingSession.liveTradingEnabled) return;
-        if (!this.flattenStreamReady(group, attempt)) return;
+        if (!group.autoFlattenEnabled) return;
+        if (!this.options.tradingSession.liveTradingEnabled || !this.flattenStreamReady(group, attempt)) {
+          if (attempt === 0) this.flattenDeferred.add(groupId);
+          return;
+        }
         await this.latestPositions();
         if (!target) {
           const planned = this.flattenPlan(group);
@@ -1250,7 +1270,11 @@ export class LegGuardService {
           return;
         }
         if (!this.options.tradingSession.liveTradingEnabled || !this.getGroup(groupId).autoFlattenEnabled) return;
-        if (!this.flattenStreamReady(group, attempt)) return;
+        if (!this.flattenStreamReady(group, attempt)) {
+          // Earlier fills were already confirmed on REST, so a later retry plans from fresh positions.
+          this.flattenDeferred.add(groupId);
+          return;
+        }
         const maker = attempt === 0;
         const raw = {
           symbol: target.symbol,

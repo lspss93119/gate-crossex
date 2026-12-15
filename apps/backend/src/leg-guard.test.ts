@@ -268,6 +268,26 @@ describe('leg guard detection', () => {
     expect(createOrder).not.toHaveBeenCalled();
   });
 
+  it('retries a flatten held back by a dropped stream once the stream is live again', async () => {
+    const createOrder = vi.fn(async (raw: unknown) => ({ id: 'retry-flatten', state: 'FILLED', executedQuantity: (raw as { quantity: string }).quantity }));
+    let flattened = false;
+    const { service } = liveService({
+      runtime: { createOrder: async (raw: unknown) => { flattened = true; return createOrder(raw); } },
+      refreshPositions: async () => [position(LEFT, 'LONG', flattened ? '0.5' : '1'), position(RIGHT, 'SHORT', '0.5')],
+    });
+    const group = bind(service);
+    service.setAutoFlatten(group.id, true);
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
+    service.setStreamStatus('disconnected');
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')], 'rest');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(createOrder).not.toHaveBeenCalled();
+    service.setStreamStatus('live');
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')], 'rest');
+    await vi.waitFor(() => expect(createOrder).toHaveBeenCalledTimes(1));
+    expect(createOrder.mock.calls[0]![0]).toMatchObject({ symbol: LEFT, side: 'SELL', quantity: '0.5', reduceOnly: true });
+  });
+
   it('gives the opening bypass only to the group its own strategy created', () => {
     const { service } = liveService({
       strategyRecords: () => [{

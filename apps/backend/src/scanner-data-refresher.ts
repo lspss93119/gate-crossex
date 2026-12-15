@@ -439,7 +439,9 @@ export class ScannerDataRefresher {
     if (existing && earliest > start + nativeIntervalMs) {
       throw new PublicMarketDataError('INCOMPLETE_HISTORY');
     }
-    const continuityLimitMs = 1.5 * Math.max(nativeIntervalMs, 2 * HOUR4);
+    // One missed settlement must break continuity: hourly venues get ~1.5 h, 8-hour venues ~12 h,
+    // plus a little slack for timestamp jitter.
+    const continuityLimitMs = 1.5 * nativeIntervalMs + 10 * 60_000;
     let contiguousTo = latest;
     let incomplete = false;
     if (existing && earliest - existing.coveredTo > continuityLimitMs) {

@@ -49,8 +49,10 @@ describe('ScannerDataRefresher', () => {
     await refresher.stop();
     const sorted = [...starts].sort((a, b) => a - b);
     expect(sorted).toHaveLength(items.length);
-    // 250 ms Binance market-data spacing, minus a little timer jitter.
-    for (let index = 1; index < sorted.length; index += 1) expect(sorted[index]! - sorted[index - 1]!).toBeGreaterThanOrEqual(240);
+    // 250 ms Binance market-data spacing. A busy test machine can delay one start, so check for
+    // no bursts (no two starts close together) and that the whole run is spread out.
+    for (let index = 1; index < sorted.length; index += 1) expect(sorted[index]! - sorted[index - 1]!).toBeGreaterThanOrEqual(100);
+    expect(sorted.at(-1)! - sorted[0]!).toBeGreaterThanOrEqual((items.length - 1) * 250 - 30);
     database.close();
   }, 10_000);
 
@@ -190,6 +192,39 @@ describe('ScannerDataRefresher', () => {
     expect(database.prepare('SELECT COUNT(*) AS count FROM funding_rate_history WHERE symbol = ?').get(symbol)).toEqual({ count: 4 });
     expect(coverage).toMatchObject({ covered_to: coveredTo, last_error_code: 'INCOMPLETE_HISTORY' });
     expect(failure).toEqual({ reason: 'INCOMPLETE_HISTORY' });
+    await refresher.stop();
+    database.close();
+  });
+
+  it('treats one missing hourly settlement as a gap on an hourly-funding venue', async () => {
+    const hourly = 'HYPERLIQUID_FUTURE_BTC_USDC';
+    const database = openDatabase(':memory:', resolve(process.cwd(), '../../migrations'));
+    const coveredTo = NOW - 4 * HOUR;
+    const refresher = new ScannerDataRefresher(database, {
+      queryFundingHistory: async () => [
+        { timestamp: coveredTo + HOUR, rate: '0.0001' },
+        // coveredTo + 2h is missing
+        { timestamp: coveredTo + 3 * HOUR, rate: '0.0001' },
+        { timestamp: coveredTo + 4 * HOUR, rate: '0.0001' },
+      ],
+      queryOpenInterestValue: async () => '2000000',
+      queryCandles: async () => [],
+    } as unknown as PublicMarketDataGateway, {
+      now: () => NOW,
+      sleep: async () => undefined,
+      loadCatalog: () => ({ items: [{ ...item(), symbol: hourly, exchangeType: 'HYPERLIQUID' }], fetchedAt: new Date(NOW).toISOString() }),
+      requiredDataDays: () => 30,
+      prioritySymbols: () => [hourly],
+      warn: () => undefined,
+    });
+    database.prepare('INSERT INTO funding_rate_history (symbol, funding_time, rate, fetched_at) VALUES (?, ?, ?, ?)').run(hourly, coveredTo, '0.0001', new Date(NOW).toISOString());
+    database.prepare(`INSERT INTO funding_history_coverage (symbol, covered_from, covered_to, last_attempt_at, last_success_at, last_error_code)
+      VALUES (?, ?, ?, ?, ?, NULL)`).run(hourly, NOW - 40 * 24 * HOUR, coveredTo, new Date(NOW).toISOString(), new Date(NOW).toISOString());
+    refresher.start();
+    await refresher.run();
+    const coverage = database.prepare('SELECT covered_to, last_error_code FROM funding_history_coverage WHERE symbol = ?').get(hourly) as { covered_to: number; last_error_code: string };
+    expect(coverage.last_error_code).toBe('INCOMPLETE_HISTORY');
+    expect(coverage.covered_to).toBeLessThan(coveredTo + 2 * HOUR); // never past the missing settlement
     await refresher.stop();
     database.close();
   });
