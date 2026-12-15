@@ -81,7 +81,7 @@ const CONFIRMATION_REQUEST_INTERVAL_MS = 10_000;
 const EXTERNAL_CONFIRMATION_TIMEOUT_MS = 60_000;
 /** An opening pair only counts as "filling" while its record was updated this recently. */
 const OPENING_PROGRESS_WINDOW_MS = 5 * 60_000;
-/** A paused or stopped opening is only adopted this long after its last update; older ones are history. */
+/** After this long, a paused or stopped opening is only adopted if the position still equals its fills exactly. */
 const ENDED_OPENING_WINDOW_MS = 24 * 60 * 60_000;
 const ENDED_OPENING_STATUSES = new Set(['PAUSED', 'STOPPED', 'PAUSE_PENDING_REMOTE', 'STOP_PENDING_REMOTE']);
 /** Statuses in which the engine may still trade for a strategy, so its group must not be replaced. */
@@ -1111,6 +1111,9 @@ export class LegGuardService {
         ? { position: right, amount: residualRight, direction: group.rightDirection }
         : null;
     if (!residual) return { balanced: true };
+    if (this.exceedsOpeningFills(group, residual.position)) {
+      return { blocked: 'flatten_size_unavailable' };
+    }
     const market = this.options.marketData?.(residual.position.symbol);
     const side = residual.direction === 'LONG' ? 'SELL' : 'BUY';
     const fallback = residual.position.markPrice;
@@ -1127,6 +1130,21 @@ export class LegGuardService {
         price,
       },
     };
+  }
+
+  /**
+   * When the opening itself left one leg ahead, a leg larger than the strategy's own fills includes
+   * a position the user already held, which must never be reduced automatically.
+   */
+  private exceedsOpeningFills(group: HedgeGroup, position: LegGuardPosition): boolean {
+    if (!group.sourceStrategyId) return false;
+    const strategy = (this.options.strategyRecords?.() ?? []).find((candidate) => candidate.id === group.sourceStrategyId);
+    if (!strategy) return false;
+    const { left, right } = ledgerOf(strategy);
+    const larger = Decimal.max(left, right);
+    const surplus = left.minus(right).abs();
+    if (!larger.gt(0) || surplus.div(larger).mul(100).lte(decimal(this.settings().imbalancePct))) return false;
+    return decimal(position.quantity).gt(position.symbol === group.leftSymbol ? left : right);
   }
 
   private missingPosition(
@@ -1525,12 +1543,14 @@ export class LegGuardService {
   private openedSingleLeg(strategy: Record<string, unknown>, pair: StrategyPair): boolean {
     const config = strategy.config as Record<string, unknown>;
     if (config.kind !== 'position') return false;
+    const filled = ledgerOf(strategy);
     if (strategy.status !== 'RUNNING') {
       if (!ENDED_OPENING_STATUSES.has(String(strategy.status))) return false;
       const updatedAt = Date.parse(String(strategy.updatedAt));
-      if (!Number.isFinite(updatedAt) || this.now() - updatedAt > ENDED_OPENING_WINDOW_MS) return false;
+      const recent = Number.isFinite(updatedAt) && this.now() - updatedAt <= ENDED_OPENING_WINDOW_MS;
+      if (!recent && !(decimal(this.positions.get(pair.leftSymbol)?.quantity).eq(filled.left)
+        && decimal(this.positions.get(pair.rightSymbol)?.quantity).eq(filled.right))) return false;
     }
-    const filled = ledgerOf(strategy);
     const larger = Decimal.max(filled.left, filled.right);
     const excess = filled.left.minus(filled.right).abs();
     if (!larger.gt(0) || excess.div(larger).mul(100).lte(decimal(this.settings().imbalancePct))) return false;

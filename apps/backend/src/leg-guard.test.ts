@@ -1240,7 +1240,7 @@ describe('leg guard opening with only the first leg filled', () => {
       [openingRecord({ left: '0' }), firstLeg()], // pre-existing position, no fill yet
       [openingRecord(), [position(LEFT, 'SHORT', '1')]], // opposite direction
       [openingRecord(), [position(RIGHT, 'SHORT', '1')]], // the filled leg is gone
-      [openingRecord({ status: 'PAUSED', updatedAt: Date.now() - 25 * 60 * 60_000 }), firstLeg()], // history
+      [openingRecord({ status: 'PAUSED', updatedAt: Date.now() - 25 * 60 * 60_000 }), [position(LEFT, 'LONG', '2')]], // old, and no longer its size
       [openingRecord({ status: 'COMPLETED' }), firstLeg()],
       [openingRecord({ kind: 'auto' }), firstLeg()],
     ];
@@ -1310,6 +1310,61 @@ describe('leg guard opening with only the first leg filled', () => {
     const manual = bind(service);
     service.reconcile(firstLeg(), 'rest');
     expect(service.listGroups().map((group) => group.id)).toEqual([manual.id]);
+  });
+
+  it('still protects an opening that ended days ago when the position equals its fills', () => {
+    const { service } = liveService({ strategyRecords: () => [openingRecord({ status: 'STOPPED', updatedAt: Date.now() - 72 * 60 * 60_000 })] });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+  });
+
+  it.each([
+    { name: 'mixed with 0.4 of the user\'s own', held: ['1.4', '0.4'], order: null },
+    { name: 'left leg liquidated after a partial opening', held: ['0', '0.4'], order: { symbol: RIGHT, side: 'BUY', quantity: '0.4' } },
+    { name: 'right leg liquidated after a partial opening', held: ['1', '0'], order: { symbol: LEFT, side: 'SELL', quantity: '1' } },
+  ])('limits auto-flatten to the strategy\'s own fills: $name', async ({ held, order }) => {
+    const createOrder = vi.fn(async (raw: unknown) => ({ id: 'partial', state: 'FILLED', executedQuantity: (raw as { quantity: string }).quantity }));
+    const alerts: Array<string | null> = [];
+    const now = () => (createOrder.mock.calls.length > 0 ? [] : [position(LEFT, 'LONG', held[0]!), position(RIGHT, 'SHORT', held[1]!)]);
+    let record = openingRecord({ right: '0.4' });
+    const { service } = liveService({
+      runtime: { createOrder }, strategyRecords: () => [record], refreshPositions: async () => now(),
+      onLegAlert: (event) => { alerts.push(event.reason); },
+    });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.4')], 'rest');
+    service.setAutoFlatten(service.listGroups()[0]!.id, true);
+    record = openingRecord({ right: '0.4', status: 'PAUSED' });
+    service.reconcile(now(), 'rest');
+    if (order) {
+      await vi.waitFor(() => expect(createOrder).toHaveBeenCalledTimes(1));
+      expect(createOrder.mock.calls[0]![0]).toMatchObject({ ...order, reduceOnly: true });
+    } else {
+      await vi.waitFor(() => expect(alerts).toContain('flatten_size_unavailable'));
+      expect(createOrder).not.toHaveBeenCalled();
+    }
+  });
+
+  it('alerts but never flattens when the leg includes a position the strategy did not open', async () => {
+    const createOrder = vi.fn(async () => ({ id: 'must-not-send', state: 'FILLED', executedQuantity: '1' }));
+    const alerts: Array<string | null> = [];
+    const mixed = () => [position(LEFT, 'LONG', '100')];
+    const { service } = liveService({
+      runtime: { createOrder },
+      strategyRecords: () => [openingRecord({ status: 'PAUSED' })],
+      refreshPositions: async () => mixed(),
+      onLegAlert: (event) => { alerts.push(event.reason); },
+    });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile(mixed(), 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+    service.setAutoFlatten(service.listGroups()[0]!.id, true);
+    await vi.waitFor(() => expect(alerts).toContain('flatten_size_unavailable'));
+    expect(createOrder).not.toHaveBeenCalled();
   });
 
   it('flattens the filled leg reduce-only, and only after the user enables auto-flatten', async () => {
