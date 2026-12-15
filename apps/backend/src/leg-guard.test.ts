@@ -1169,6 +1169,247 @@ describe('leg guard order fence and session gate', () => {
   });
 });
 
+interface OpeningOverrides { id?: string; status?: string; left?: string; right?: string; updatedAt?: number; createdAt?: number; rightVenue?: string; kind?: string }
+
+function openingRecord(overrides: OpeningOverrides = {}): Record<string, unknown> {
+  const { id = 'OPEN-1', status = 'RUNNING', left = '1', right = '0', updatedAt = Date.now(), createdAt = 1_000, rightVenue = 'OKX', kind = 'position' } = overrides;
+  return {
+    id, status, kind, filledLeft: left, filledRight: right,
+    createdAt: new Date(createdAt).toISOString(), updatedAt: new Date(updatedAt).toISOString(),
+    config: { kind, leftVenue: 'BINANCE', rightVenue, asset: 'BTC', leftSide: 'BUY', rightSide: 'SELL', totalAmount: '1', reduceOnly: false },
+  };
+}
+
+function persistStrategy(service: LegGuardService, id = 'OPEN-1'): void {
+  const now = new Date().toISOString();
+  databaseOf(service).prepare(`INSERT INTO execution_strategies (id, kind, environment, status, config_json, created_at, updated_at)
+    VALUES (?, 'position', 'live', 'RUNNING', '{}', ?, ?)`).run(id, now, now);
+}
+
+describe('leg guard opening with only the first leg filled', () => {
+  const firstLeg = () => [position(LEFT, 'LONG', '1')];
+  const noGrace = { imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 };
+
+  it('watches a running opening from the first fill, with auto-flatten off and only a warning', () => {
+    const { service } = liveService({ strategyRecords: () => [openingRecord()] });
+    persistStrategy(service);
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.currentGroups()).toHaveLength(1);
+    expect(service.currentGroups()[0]).toMatchObject({
+      sourceStrategyId: 'OPEN-1', status: 'warning', reason: 'opening_in_progress', autoFlattenEnabled: false,
+    });
+  });
+
+  it('escalates and pauses a running opening whose second leg never fills, even while it keeps updating', async () => {
+    let clock = Date.now();
+    const pauses: string[] = [];
+    const { service } = liveService({
+      now: () => clock,
+      strategyRecords: () => [openingRecord({ updatedAt: clock })],
+      onStrategyPause: async (id) => { pauses.push(id); },
+    });
+    persistStrategy(service);
+    service.reconcile(firstLeg(), 'rest');
+    clock += 4 * 60_000;
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('warning');
+    clock += 2 * 60_000;
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: 'Single leg position missing' });
+    await vi.waitFor(() => expect(pauses).toEqual(['OPEN-1']));
+  });
+
+  it.each([
+    { name: 'hedged fills next to a position the user already held', right: '1', held: ['101', '1'], paused: false },
+    { name: 'a leg that lost part of its fills', right: '1', held: ['1', '0.5'], paused: true },
+    { name: 'a second leg that never filled', right: '0', held: ['101', '0'], paused: true },
+  ])('judges a long-running opening by its own fills: $name', async ({ right, held, paused }) => {
+    let clock = Date.now();
+    const pauses: string[] = [];
+    const { service } = liveService({
+      now: () => clock,
+      strategyRecords: () => [openingRecord({ right, updatedAt: clock })],
+      onStrategyPause: async (id) => { pauses.push(id); },
+    });
+    persistStrategy(service);
+    for (let minute = 0; minute <= 8; minute += 2) {
+      service.reconcile([position(LEFT, 'LONG', held[0]!), position(RIGHT, 'SHORT', held[1]!)], 'rest');
+      clock += 2 * 60_000;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pauses).toEqual(paused ? ['OPEN-1'] : []);
+  });
+
+  it.each(['PAUSED', 'STOPPED', 'PAUSE_PENDING_REMOTE'])('protects an opening that became %s before the guard saw both legs', (status) => {
+    const { service } = liveService({ strategyRecords: () => [openingRecord({ status })] });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.currentGroups()[0]).toMatchObject({ sourceStrategyId: 'OPEN-1', status: 'single_leg' });
+  });
+
+  it('protects a stopped opening whose second leg filled only partly', () => {
+    const { service } = liveService({ strategyRecords: () => [openingRecord({ status: 'STOPPED', right: '0.4' })] });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile([...firstLeg(), position(RIGHT, 'SHORT', '0.4')], 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+  });
+
+  it('never claims positions the strategy did not open', () => {
+    const cases: Array<[Record<string, unknown>, PortfolioFuturesPosition[]]> = [
+      [openingRecord({ left: '0' }), firstLeg()], // pre-existing position, no fill yet
+      [openingRecord(), [position(LEFT, 'SHORT', '1')]], // opposite direction
+      [openingRecord(), [position(RIGHT, 'SHORT', '1')]], // the filled leg is gone
+      [openingRecord({ status: 'PAUSED', updatedAt: Date.now() - 25 * 60 * 60_000 }), [position(LEFT, 'LONG', '2')]], // old, and no longer its size
+      [openingRecord({ status: 'COMPLETED' }), firstLeg()],
+      [openingRecord({ kind: 'auto' }), firstLeg()],
+    ];
+    for (const [record, positions] of cases) {
+      const { service } = liveService({ strategyRecords: () => [record] });
+      persistStrategy(service);
+      service.reconcile(positions, 'rest');
+      expect(service.listGroups()).toHaveLength(0);
+    }
+  });
+
+  it('ignores a first-leg remainder too small for the other venue to hedge', () => {
+    const { service } = liveService({ strategyRecords: () => [openingRecord({ left: '0.05' })] });
+    persistStrategy(service);
+    service.reconcile([position(LEFT, 'LONG', '0.05')], 'rest');
+    expect(service.listGroups()).toHaveLength(0);
+  });
+
+  it('does not bring back an unbound group until the strategy fills again', () => {
+    let left = '1';
+    const { service } = liveService({ strategyRecords: () => [openingRecord({ status: 'PAUSED', left })] });
+    persistStrategy(service);
+    service.reconcile(firstLeg(), 'rest');
+    service.unbindGroup(service.listGroups()[0]!.id);
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.listGroups()).toHaveLength(0);
+    left = '2';
+    service.reconcile([position(LEFT, 'LONG', '2')], 'rest');
+    expect(service.listGroups()).toHaveLength(1);
+  });
+
+  it('replaces the leftover group of an older trade, but not one that still holds a position', () => {
+    const records = [
+      openingRecord({ id: 'NEW', createdAt: 2_000 }),
+      openingRecord({ id: 'OLD', status: 'COMPLETED', right: '1', rightVenue: 'BYBIT' }),
+    ];
+    let active = [openingRecord({ id: 'OLD', right: '1', rightVenue: 'BYBIT' })];
+    const { service } = liveService({ strategyRecords: () => active });
+    persistStrategy(service, 'OLD'); persistStrategy(service, 'NEW');
+    const bybit = 'BYBIT_FUTURE_BTC_USDT';
+    service.reconcile([...firstLeg(), position(bybit, 'SHORT', '1')], 'rest');
+    active = records;
+    service.reconcile([position(LEFT, 'LONG', '2'), position(bybit, 'SHORT', '1')], 'rest');
+    expect(service.listGroups().map((group) => group.sourceStrategyId)).toEqual(['OLD']);
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.listGroups()).toHaveLength(1);
+    expect(service.listGroups()[0]).toMatchObject({ sourceStrategyId: 'NEW', rightSymbol: RIGHT, autoFlattenEnabled: false });
+  });
+
+  it('relinks the same pair to the newer strategy once, keeping the group stable between snapshots', () => {
+    let active = [openingRecord({ id: 'OLD', status: 'PAUSED' })];
+    const { service } = liveService({ strategyRecords: () => active });
+    persistStrategy(service, 'OLD'); persistStrategy(service, 'NEW');
+    service.reconcile(firstLeg(), 'rest');
+    const id = service.listGroups()[0]!.id;
+    service.setAutoFlatten(id, true);
+    active = [openingRecord({ id: 'NEW', status: 'PAUSED', createdAt: 2_000 }), ...active];
+    for (let round = 0; round < 3; round += 1) {
+      service.reconcile(firstLeg(), 'rest');
+      expect(service.listGroups()).toMatchObject([{ id, sourceStrategyId: 'NEW', autoFlattenEnabled: true }]);
+    }
+  });
+
+  it('never replaces a manually bound group', () => {
+    const { service } = liveService({ strategyRecords: () => [openingRecord({ createdAt: Date.now() + 60_000 })] });
+    persistStrategy(service);
+    const manual = bind(service);
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.listGroups().map((group) => group.id)).toEqual([manual.id]);
+  });
+
+  it('still protects an opening that ended days ago when the position equals its fills', () => {
+    const { service } = liveService({ strategyRecords: () => [openingRecord({ status: 'STOPPED', updatedAt: Date.now() - 72 * 60 * 60_000 })] });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile(firstLeg(), 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+  });
+
+  it.each([
+    { name: 'mixed with 0.4 of the user\'s own', held: ['1.4', '0.4'], order: null },
+    { name: 'left leg liquidated after a partial opening', held: ['0', '0.4'], order: { symbol: RIGHT, side: 'BUY', quantity: '0.4' } },
+    { name: 'right leg liquidated after a partial opening', held: ['1', '0'], order: { symbol: LEFT, side: 'SELL', quantity: '1' } },
+  ])('limits auto-flatten to the strategy\'s own fills: $name', async ({ held, order }) => {
+    const createOrder = vi.fn(async (raw: unknown) => ({ id: 'partial', state: 'FILLED', executedQuantity: (raw as { quantity: string }).quantity }));
+    const alerts: Array<string | null> = [];
+    const now = () => (createOrder.mock.calls.length > 0 ? [] : [position(LEFT, 'LONG', held[0]!), position(RIGHT, 'SHORT', held[1]!)]);
+    let record = openingRecord({ right: '0.4' });
+    const { service } = liveService({
+      runtime: { createOrder }, strategyRecords: () => [record], refreshPositions: async () => now(),
+      onLegAlert: (event) => { alerts.push(event.reason); },
+    });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.4')], 'rest');
+    service.setAutoFlatten(service.listGroups()[0]!.id, true);
+    record = openingRecord({ right: '0.4', status: 'PAUSED' });
+    service.reconcile(now(), 'rest');
+    if (order) {
+      await vi.waitFor(() => expect(createOrder).toHaveBeenCalledTimes(1));
+      expect(createOrder.mock.calls[0]![0]).toMatchObject({ ...order, reduceOnly: true });
+    } else {
+      await vi.waitFor(() => expect(alerts).toContain('flatten_size_unavailable'));
+      expect(createOrder).not.toHaveBeenCalled();
+    }
+  });
+
+  it('alerts but never flattens when the leg includes a position the strategy did not open', async () => {
+    const createOrder = vi.fn(async () => ({ id: 'must-not-send', state: 'FILLED', executedQuantity: '1' }));
+    const alerts: Array<string | null> = [];
+    const mixed = () => [position(LEFT, 'LONG', '100')];
+    const { service } = liveService({
+      runtime: { createOrder },
+      strategyRecords: () => [openingRecord({ status: 'PAUSED' })],
+      refreshPositions: async () => mixed(),
+      onLegAlert: (event) => { alerts.push(event.reason); },
+    });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile(mixed(), 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+    service.setAutoFlatten(service.listGroups()[0]!.id, true);
+    await vi.waitFor(() => expect(alerts).toContain('flatten_size_unavailable'));
+    expect(createOrder).not.toHaveBeenCalled();
+  });
+
+  it('flattens the filled leg reduce-only, and only after the user enables auto-flatten', async () => {
+    let held = '1';
+    const createOrder = vi.fn(async (raw: unknown) => {
+      held = '0';
+      return { id: 'first-leg', state: 'FILLED', executedQuantity: (raw as { quantity: string }).quantity };
+    });
+    const { service } = liveService({
+      runtime: { createOrder },
+      strategyRecords: () => [openingRecord({ status: 'PAUSED' })],
+      refreshPositions: async () => (held === '0' ? [] : firstLeg()),
+    });
+    persistStrategy(service);
+    service.updateSettings(noGrace);
+    service.reconcile(firstLeg(), 'rest');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(createOrder).not.toHaveBeenCalled();
+    service.setAutoFlatten(service.listGroups()[0]!.id, true);
+    await vi.waitFor(() => expect(createOrder).toHaveBeenCalledTimes(1));
+    expect(createOrder.mock.calls[0]![0]).toMatchObject({ symbol: LEFT, side: 'SELL', quantity: '1', reduceOnly: true, positionSide: 'LONG' });
+  });
+});
+
 function balancedPair(): PortfolioFuturesPosition[] {
   return [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '1')];
 }

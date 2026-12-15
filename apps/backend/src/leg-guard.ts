@@ -81,6 +81,11 @@ const CONFIRMATION_REQUEST_INTERVAL_MS = 10_000;
 const EXTERNAL_CONFIRMATION_TIMEOUT_MS = 60_000;
 /** An opening pair only counts as "filling" while its record was updated this recently. */
 const OPENING_PROGRESS_WINDOW_MS = 5 * 60_000;
+/** After this long, a paused or stopped opening is only adopted if the position still equals its fills exactly. */
+const ENDED_OPENING_WINDOW_MS = 24 * 60 * 60_000;
+const ENDED_OPENING_STATUSES = new Set(['PAUSED', 'STOPPED', 'PAUSE_PENDING_REMOTE', 'STOP_PENDING_REMOTE']);
+/** Statuses in which the engine may still trade for a strategy, so its group must not be replaced. */
+const ENGINE_OWNED_STATUSES = new Set(['RUNNING', 'PAUSE_PENDING_REMOTE', 'STOP_PENDING_REMOTE']);
 /** If REST cannot confirm for this long after grace, escalate anyway so strategies pause and the user is alerted. */
 const CONFIRMATION_TIMEOUT_MS = 2 * 60_000;
 const GRACE_CHECK_MIN_DELAY_MS = 500;
@@ -186,7 +191,7 @@ export function evaluateLegGuard(input: LegGuardEvaluationInput): LegGuardEvalua
   }
   if (input.openingInProgress) {
     return oneLegMissing || differencePct.gt(threshold)
-      ? output('warning', 'opening_in_progress', null)
+      ? output('warning', 'opening_in_progress', input.mismatchSince ?? input.now)
       : output('normal', null, null);
   }
   if (oneLegMissing) {
@@ -477,24 +482,42 @@ export class LegGuardService {
     }
   }
 
+  /** The user's explicit unbind: the same exposure must not bring the group straight back. */
   unbindGroup(id: string): void {
-    this.database.prepare('DELETE FROM hedge_groups WHERE id = ?').run(id);
+    const group = this.listGroups().find((candidate) => candidate.id === id);
+    const strategy = group?.sourceStrategyId
+      ? (this.options.strategyRecords?.() ?? []).find((candidate) => candidate.id === group.sourceStrategyId)
+      : undefined;
+    this.database.transaction(() => {
+      if (group?.sourceStrategyId && strategy) {
+        this.database.prepare(`INSERT INTO leg_guard_dismissals (strategy_id, ledger, dismissed_at) VALUES (?, ?, ?)
+          ON CONFLICT(strategy_id) DO UPDATE SET ledger = excluded.ledger, dismissed_at = excluded.dismissed_at`)
+          .run(group.sourceStrategyId, ledgerKey(strategy), new Date(this.now()).toISOString());
+      }
+      this.removeGroup(id);
+    })();
+  }
+
+  /** Forget everything remembered about a group's previous exposure. */
+  private resetGroupState(id: string): void {
     this.mismatchSince.delete(id);
     this.confirmedSingleLeg.delete(id);
     const timer = this.graceTimers.get(id);
     if (timer) clearTimeout(timer);
     this.graceTimers.delete(id);
     this.lastAlertStatus.delete(id);
-    this.flattening.delete(id);
     this.flattenGaveUp.delete(id);
-    this.latestEvaluation.delete(id);
-    this.pendingExternalReasons.delete(id);
+    this.clearPendingExternal(id);
     this.pendingLiquidations.delete(id);
     this.flattenDeferred.delete(id);
     this.expiredExternalWarnings.delete(id);
-    const externalTimer = this.externalConfirmationTimers.get(id);
-    if (externalTimer) clearTimeout(externalTimer);
-    this.externalConfirmationTimers.delete(id);
+  }
+
+  private removeGroup(id: string): void {
+    this.database.prepare('DELETE FROM hedge_groups WHERE id = ?').run(id);
+    this.resetGroupState(id);
+    this.flattening.delete(id);
+    this.latestEvaluation.delete(id);
     for (const listener of [...this.removedListeners]) {
       try { listener(id); } catch { /* isolated */ }
     }
@@ -737,7 +760,9 @@ export class LegGuardService {
       completeSnapshot: this.snapshotMeta.completeSnapshot,
       snapshotAt: this.snapshotMeta.snapshotAt,
       closingInProgress: closing.has(group.leftSymbol) || closing.has(group.rightSymbol),
-      openingInProgress: group.sourceStrategyId !== null && opening.has(group.sourceStrategyId),
+      openingInProgress: group.sourceStrategyId !== null
+        && opening.has(group.sourceStrategyId)
+        && !this.openingExposureOverdue(group),
     });
   }
 
@@ -1086,6 +1111,9 @@ export class LegGuardService {
         ? { position: right, amount: residualRight, direction: group.rightDirection }
         : null;
     if (!residual) return { balanced: true };
+    if (this.exceedsOpeningFills(group, residual.position)) {
+      return { blocked: 'flatten_size_unavailable' };
+    }
     const market = this.options.marketData?.(residual.position.symbol);
     const side = residual.direction === 'LONG' ? 'SELL' : 'BUY';
     const fallback = residual.position.markPrice;
@@ -1102,6 +1130,21 @@ export class LegGuardService {
         price,
       },
     };
+  }
+
+  /**
+   * When the opening itself left one leg ahead, a leg larger than the strategy's own fills includes
+   * a position the user already held, which must never be reduced automatically.
+   */
+  private exceedsOpeningFills(group: HedgeGroup, position: LegGuardPosition): boolean {
+    if (!group.sourceStrategyId) return false;
+    const strategy = (this.options.strategyRecords?.() ?? []).find((candidate) => candidate.id === group.sourceStrategyId);
+    if (!strategy) return false;
+    const { left, right } = ledgerOf(strategy);
+    const larger = Decimal.max(left, right);
+    const surplus = left.minus(right).abs();
+    if (!larger.gt(0) || surplus.div(larger).mul(100).lte(decimal(this.settings().imbalancePct))) return false;
+    return decimal(position.quantity).gt(position.symbol === group.leftSymbol ? left : right);
   }
 
   private missingPosition(
@@ -1470,43 +1513,135 @@ export class LegGuardService {
     }
   }
 
+  /** True once a filling pair has stayed unbalanced too long by an amount that could have been hedged. */
+  private openingExposureOverdue(group: HedgeGroup): boolean {
+    const since = this.mismatchSince.get(group.id);
+    if (since === undefined || this.now() - since <= OPENING_PROGRESS_WINDOW_MS) return false;
+    const left = decimal(this.positions.get(group.leftSymbol)?.quantity);
+    const right = decimal(this.positions.get(group.rightSymbol)?.quantity);
+    const leftLags = left.lt(right);
+    // Judge by the strategy's own fills: if they are hedged and the smaller leg still holds all of
+    // them, the difference is a position the user already had, not a reason to pause the opening.
+    const strategy = (this.options.strategyRecords?.() ?? []).find((candidate) => candidate.id === group.sourceStrategyId);
+    if (strategy) {
+      const filled = ledgerOf(strategy);
+      const [own, other] = leftLags ? [filled.left, filled.right] : [filled.right, filled.left];
+      const hedged = other.minus(own).lte(other.mul(decimal(this.settings().imbalancePct)).div(100));
+      if (hedged && (leftLags ? left : right).gte(own)) return false;
+    }
+    // Dust below the lagging venue's minimum is carried into the next clip by the strategy engine.
+    return this.hedgeable(leftLags ? group.leftSymbol : group.rightSymbol, left.minus(right).abs());
+  }
+
+  /** Whether the venue would accept an order of this size. Unknown constraints count as yes (fail safe). */
+  private hedgeable(laggingSymbol: string, quantity: Decimal): boolean {
+    const row = this.database.prepare('SELECT min_size, min_notional FROM crossex_instruments WHERE symbol = ?')
+      .get(laggingSymbol) as { min_size: string | null; min_notional: string | null } | undefined;
+    if (!row) return true;
+    if (row.min_size && quantity.lt(decimal(row.min_size))) return false;
+    if (!row.min_notional) return true;
+    const market = this.options.marketData?.(laggingSymbol);
+    const price = decimal(market?.markPrice ?? this.positions.get(laggingSymbol)?.markPrice);
+    return !price.gt(0) || quantity.mul(price).gte(decimal(row.min_notional));
+  }
+
+  /**
+   * The strategy's own fills left one leg larger than the other, and the account still holds it.
+   * This covers the window before the second leg exists, and an opening that was paused or stopped
+   * (for example after the engine gave up hedging) before both legs were ever seen together.
+   */
+  private openedSingleLeg(strategy: Record<string, unknown>, pair: StrategyPair): boolean {
+    const config = strategy.config as Record<string, unknown>;
+    if (config.kind !== 'position') return false;
+    const filled = ledgerOf(strategy);
+    if (strategy.status !== 'RUNNING') {
+      if (!ENDED_OPENING_STATUSES.has(String(strategy.status))) return false;
+      const updatedAt = Date.parse(String(strategy.updatedAt));
+      const recent = Number.isFinite(updatedAt) && this.now() - updatedAt <= ENDED_OPENING_WINDOW_MS;
+      if (!recent && !(decimal(this.positions.get(pair.leftSymbol)?.quantity).eq(filled.left)
+        && decimal(this.positions.get(pair.rightSymbol)?.quantity).eq(filled.right))) return false;
+    }
+    const larger = Decimal.max(filled.left, filled.right);
+    const excess = filled.left.minus(filled.right).abs();
+    if (!larger.gt(0) || excess.div(larger).mul(100).lte(decimal(this.settings().imbalancePct))) return false;
+    const leftLeads = filled.left.gt(filled.right);
+    const leading = this.positions.get(leftLeads ? pair.leftSymbol : pair.rightSymbol);
+    const lagging = this.positions.get(leftLeads ? pair.rightSymbol : pair.leftSymbol);
+    const leadingDirection = leftLeads ? pair.leftDirection : pair.rightDirection;
+    const laggingDirection = leftLeads ? pair.rightDirection : pair.leftDirection;
+    // A missing or opposite position means the filled leg is already gone; this is not our exposure.
+    if (!leading || !decimal(leading.quantity).gt(0) || leading.direction !== leadingDirection) return false;
+    if (lagging && decimal(lagging.quantity).gt(0) && lagging.direction !== laggingDirection) return false;
+    return this.hedgeable(leftLeads ? pair.rightSymbol : pair.leftSymbol, excess);
+  }
+
+  private dismissed(strategy: Record<string, unknown>): boolean {
+    const row = this.database.prepare('SELECT ledger FROM leg_guard_dismissals WHERE strategy_id = ?')
+      .get(strategy.id) as { ledger: string } | undefined;
+    return row !== undefined && row.ledger === ledgerKey(strategy);
+  }
+
+  /**
+   * Groups outlive their strategy, so an earlier trade on the same contract can occupy a symbol.
+   * Such a group is only replaceable when its strategy no longer trades and this strategy's own
+   * fills account for every position on the symbols involved, i.e. the old hedge is gone.
+   */
+  private staleGroup(
+    group: HedgeGroup,
+    pair: StrategyPair,
+    strategy: Record<string, unknown>,
+    strategies: Array<Record<string, unknown>>,
+  ): boolean {
+    if (group.source !== 'strategy' || this.flattening.has(group.id) || this.groupQueues.has(group.id)) return false;
+    const owner = strategies.find((candidate) => candidate.id === group.sourceStrategyId);
+    if (owner && ENGINE_OWNED_STATUSES.has(String(owner.status))) return false;
+    // Only a newer trade replaces an older one; otherwise two ended strategies with equal fills would
+    // take the group from each other on every snapshot and no grace period could ever finish.
+    const ownedSince = Date.parse(String(owner ? owner.createdAt : group.createdAt));
+    if (!(Date.parse(String(strategy.createdAt)) > ownedSince)) return false;
+    const filled = ledgerOf(strategy);
+    return [pair.leftSymbol, pair.rightSymbol, group.leftSymbol, group.rightSymbol].every((symbol) => {
+      const own = symbol === pair.leftSymbol ? filled.left : symbol === pair.rightSymbol ? filled.right : new Decimal(0);
+      return decimal(this.positions.get(symbol)?.quantity).lte(own);
+    });
+  }
+
   private syncStrategyGroups(): void {
     if (!this.snapshotMeta.completeSnapshot) return;
     const strategies = this.options.strategyRecords?.() ?? [];
     for (const strategy of strategies) {
-      if (strategy.status !== 'RUNNING') continue;
-      const config = strategy.config as Record<string, unknown> | undefined;
-      // Only plain opening pairs become hedge groups. Close plans and reduce-only runs are exits;
-      // premium (ADR) hedges use venue-specific share ratios this guard does not model.
-      if (!config
-        || config.closePlan
-        || config.reduceOnly === true
-        || config.kind === 'premium'
-        || typeof config.leftSide !== 'string'
-        || typeof config.rightSide !== 'string') {
-        continue;
-      }
-      let leftSymbol: string;
-      let rightSymbol: string;
+      const pair = strategyPair(strategy);
+      if (!pair) continue;
+      const bothLegs = strategy.status === 'RUNNING'
+        && decimal(this.positions.get(pair.leftSymbol)?.quantity).gt(0)
+        && decimal(this.positions.get(pair.rightSymbol)?.quantity).gt(0);
+      if (!bothLegs && !this.openedSingleLeg(strategy, pair)) continue;
+      const existing = this.listGroups().filter((group) => group.sourceStrategyId === strategy.id
+        || [group.leftSymbol, group.rightSymbol].some((symbol) => symbol === pair.leftSymbol || symbol === pair.rightSymbol));
+      if (existing.some((group) => group.sourceStrategyId === strategy.id)) continue;
+      if (!existing.every((group) => this.staleGroup(group, pair, strategy, strategies))) continue;
       try {
-        const legs = legsOf(config as unknown as CreateStrategyInput);
-        leftSymbol = legs.left.symbol;
-        rightSymbol = legs.right.symbol;
-      } catch {
-        continue;
-      }
-      const left = this.positions.get(leftSymbol);
-      const right = this.positions.get(rightSymbol);
-      if (!left || !right || !decimal(left.quantity).gt(0) || !decimal(right.quantity).gt(0)) {
-        continue;
-      }
-      const existing = this.database.prepare(
-        'SELECT id FROM hedge_groups '
-        + 'WHERE source_strategy_id = ? OR left_symbol IN (?, ?) OR right_symbol IN (?, ?) LIMIT 1',
-      ).get(strategy.id, leftSymbol, rightSymbol, leftSymbol, rightSymbol) as { id: string } | undefined;
-      if (existing) continue;
-      try {
-        this.insertStrategyGroup(strategy.id as string, config, leftSymbol, rightSymbol);
+        if (this.dismissed(strategy)) continue;
+        const same = existing.find((group) => group.leftSymbol === pair.leftSymbol
+          && group.rightSymbol === pair.rightSymbol
+          && group.leftDirection === pair.leftDirection
+          && group.rightDirection === pair.rightDirection);
+        // Replace atomically: a failed insert must not leave the pair without its previous group.
+        const replaced = existing.filter((group) => group !== same);
+        this.database.transaction(() => {
+          for (const group of replaced) this.database.prepare('DELETE FROM hedge_groups WHERE id = ?').run(group.id);
+          if (same) {
+            // The same pair traded again: keep the group and the user's auto-flatten choice.
+            this.database.prepare('UPDATE hedge_groups SET source_strategy_id = ? WHERE id = ?').run(strategy.id, same.id);
+          } else {
+            this.insertStrategyGroup(strategy.id as string, strategy.config as Record<string, unknown>, pair.leftSymbol, pair.rightSymbol);
+          }
+        })();
+        for (const group of replaced) this.removeGroup(group.id);
+        if (same) this.resetGroupState(same.id);
+        for (const group of existing) {
+          this.audit('leg_guard_group_replaced', { groupId: group.id, strategyId: strategy.id, relinked: group === same });
+        }
       } catch (error) {
         // Never let group bookkeeping break portfolio reconciliation or event ingestion.
         this.audit('leg_guard_strategy_group_failed', { strategyId: strategy.id, reason: String(error) });
@@ -1541,6 +1676,49 @@ export class LegGuardService {
       strategyId,
     );
   }
+}
+
+interface StrategyPair {
+  leftSymbol: string;
+  rightSymbol: string;
+  leftDirection: HedgeGroupDirection;
+  rightDirection: HedgeGroupDirection;
+}
+
+/**
+ * Only plain opening pairs become hedge groups. Close plans and reduce-only runs are exits;
+ * premium (ADR) hedges use venue-specific share ratios this guard does not model.
+ */
+function strategyPair(strategy: Record<string, unknown>): StrategyPair | null {
+  const config = strategy.config as Record<string, unknown> | undefined;
+  if (!config
+    || config.closePlan
+    || config.reduceOnly === true
+    || config.kind === 'premium'
+    || typeof config.leftSide !== 'string'
+    || typeof config.rightSide !== 'string') return null;
+  try {
+    const legs = legsOf(config as unknown as CreateStrategyInput);
+    return {
+      leftSymbol: legs.left.symbol,
+      rightSymbol: legs.right.symbol,
+      leftDirection: directionForSide(config.leftSide),
+      rightDirection: directionForSide(config.rightSide),
+    };
+  } catch {
+    return null; // malformed legacy config: ignore
+  }
+}
+
+/** Net quantity each leg still holds according to the strategy's own orders. */
+function ledgerOf(strategy: Record<string, unknown>): { left: Decimal; right: Decimal } {
+  const read = (value: unknown) => decimal(typeof value === 'string' ? value : '0');
+  return { left: read(strategy.filledLeft), right: read(strategy.filledRight) };
+}
+
+function ledgerKey(strategy: Record<string, unknown>): string {
+  const { left, right } = ledgerOf(strategy);
+  return `${left.toString()}|${right.toString()}`;
 }
 
 export function isLegGuardAttribute(attribute: string | null | undefined): boolean {
