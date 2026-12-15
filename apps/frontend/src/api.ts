@@ -180,6 +180,17 @@ export class ApiError extends Error {
   }
 }
 
+/** Keep backend validation failures useful in forms without exposing raw response payloads. */
+export function apiErrorMessage(error: unknown): string {
+  if (!(error instanceof ApiError)) return 'request_failed';
+  if (error.code !== 'invalid_request') return error.code;
+  const issues = Array.isArray(error.details?.issues) ? error.details.issues : [];
+  const first = issues.find((issue): issue is { message: string } => (
+    Boolean(issue) && typeof issue === 'object' && typeof (issue as { message?: unknown }).message === 'string'
+  ));
+  return first ? `Invalid request: ${first.message}` : 'Invalid request';
+}
+
 /** Orders the backend reported as blocking a trading-mode change, or an empty list. */
 export function unresolvedOrdersFromError(error: unknown): UnresolvedOrder[] {
   if (!(error instanceof ApiError)) return [];

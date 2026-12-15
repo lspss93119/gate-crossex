@@ -16,7 +16,7 @@ import type {
   LegGuardSettings,
   LegGuardResponse,
 } from './api.js';
-import { api, ApiError } from './api.js';
+import { api, apiErrorMessage, ApiError } from './api.js';
 import { marketSymbol } from './market-symbol.js';
 import {
   OPEN_ORDER_STATES,
@@ -408,7 +408,7 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
       });
       setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, groups: [...current.groups, response.group] } : current);
     } catch (error) {
-      setLegGuardBindError(error instanceof ApiError ? error.code : 'request_failed');
+      setLegGuardBindError(apiErrorMessage(error));
       await refreshLegGuard();
     }
   }, [legGuard, refreshLegGuard]);
@@ -420,7 +420,7 @@ export function PortfolioView({ tradingSnapshot, balances, portfolio, accountStr
       setLegGuard((current) => current ? { ...current, csrfToken: response.csrfToken, settings: response.settings } : current);
     } catch (error) {
       await refreshLegGuard();
-      throw new Error(error instanceof ApiError ? error.code : 'request_failed', { cause: error });
+      throw new Error(apiErrorMessage(error), { cause: error });
     }
   }, [legGuard, refreshLegGuard]);
 

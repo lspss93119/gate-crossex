@@ -63,6 +63,10 @@ export interface LegGuardEvaluationInput {
   snapshotAt?: number;
   /** A reduce-only / timed-close strategy is deliberately closing one of this group's legs. */
   closingInProgress?: boolean;
+  /** A running opening pair is still inside its maker/taker fill window. */
+  openingInProgress?: boolean;
+  /** A non-LIQ external reduction confirmed by REST; it bypasses grace only when imbalanced. */
+  externalReason?: string | null;
 }
 
 const SPECIAL_ATTRIBUTES = new Set(['LIQ', 'REDUCE', 'ADL']);
@@ -70,16 +74,20 @@ const REST_SNAPSHOT_MAX_AGE_MS = 2 * 60_000;
 /**
  * Gate's private position push has been seen reporting a quantity of 0 around funding settlement
  * while the position still exists. A missing or shrunken leg seen only on the push therefore stays a
- * warning until an exchange REST snapshot confirms it. LIQ/ADL order attributes still escalate at once.
+ * warning until an exchange REST snapshot confirms it. LIQ order attributes still escalate at once.
  */
 export const AWAITING_CONFIRMATION = 'Awaiting exchange confirmation';
 const CONFIRMATION_REQUEST_INTERVAL_MS = 10_000;
+const EXTERNAL_CONFIRMATION_TIMEOUT_MS = 60_000;
+/** An opening pair only counts as "filling" while its record was updated this recently. */
+const OPENING_PROGRESS_WINDOW_MS = 5 * 60_000;
 /** If REST cannot confirm for this long after grace, escalate anyway so strategies pause and the user is alerted. */
 const CONFIRMATION_TIMEOUT_MS = 2 * 60_000;
 const GRACE_CHECK_MIN_DELAY_MS = 500;
 /** While a mismatch lasts, re-check at least this often (drives the REST-outage escalation too). */
 const GRACE_RECHECK_INTERVAL_MS = 15_000;
 export const UNCONFIRMED_SINGLE_LEG = 'Single leg not confirmed: exchange snapshot unavailable';
+export const EXTERNAL_UNCONFIRMED = 'External reduction not confirmed by exchange snapshot';
 
 function decimal(value: string | number | null | undefined): Decimal {
   try {
@@ -171,6 +179,16 @@ export function evaluateLegGuard(input: LegGuardEvaluationInput): LegGuardEvalua
   const threshold = decimal(input.imbalancePct);
   const oneLegMissing = (leftQuantity.isZero() && rightQuantity.gt(0))
     || (rightQuantity.isZero() && leftQuantity.gt(0));
+  if (input.externalReason && input.source === 'rest') {
+    return oneLegMissing || differencePct.gt(threshold)
+      ? output('single_leg', input.externalReason, input.now)
+      : output('warning', input.externalReason, null);
+  }
+  if (input.openingInProgress) {
+    return oneLegMissing || differencePct.gt(threshold)
+      ? output('warning', 'opening_in_progress', null)
+      : output('normal', null, null);
+  }
   if (oneLegMissing) {
     const started = input.mismatchSince ?? input.now;
     const graceElapsed = input.now - started >= input.graceSeconds * 1_000;
@@ -215,6 +233,15 @@ interface SettingsRow {
   maker_wait_seconds: number; max_attempts: number;
 }
 
+interface PendingExternalReason {
+  reason: string;
+  symbol: string;
+  eventAt: number;
+  beforeQuantity: string | null;
+  /** REST confirmed the reduction while a deliberate close was running; re-judge once it ends. */
+  confirmedDuringClose?: boolean;
+}
+
 interface FlattenOrder { id: string; state: string; executedQuantity?: string; }
 
 interface FlattenPlan {
@@ -225,6 +252,15 @@ interface FlattenPlan {
   price: string;
 }
 
+interface LockedFlattenTarget {
+  symbol: string;
+  direction: HedgeGroupDirection;
+  side: 'BUY' | 'SELL';
+  price: string;
+  initialResidual: Decimal;
+  initialQuantity: Decimal;
+}
+
 type FlattenPlanResult =
   | { plan: FlattenPlan }
   | { balanced: true }
@@ -232,6 +268,9 @@ type FlattenPlanResult =
 
 /** Upper bound on waiting for a taker (IOC) order or a cancel to reach a terminal state. */
 const ORDER_SETTLE_TIMEOUT_MS = 30_000;
+/** Bounded REST confirmation window after a partial flatten fill. */
+const POSITION_REFRESH_MAX_POLLS = 10;
+const POSITION_REFRESH_POLL_MS = 500;
 
 export interface LegGuardOrderRuntime {
   createOrder(raw: unknown, metadata?: PlaceOrderMetadata): Promise<FlattenOrder>;
@@ -317,11 +356,24 @@ export class LegGuardService {
   private streamState: PrivateStreamState = 'disconnected';
   private snapshotMeta: LegGuardSnapshotMeta = { source: 'cache', completeSnapshot: false, snapshotAt: 0 };
   private readonly orderAttributes = new Map<string, string>();
+  /** Non-LIQ reductions wait for the REST refresh triggered by the push. */
+  private readonly pendingExternalReasons = new Map<string, PendingExternalReason>();
+  /** Single legs whose flatten was held back (stream down / not live); retried once that clears. */
+  private readonly flattenDeferred = new Set<string>();
+  /** LIQ evidence that arrived while data was unavailable; applied at the next usable evaluation. */
+  private readonly pendingLiquidations = new Map<string, { reason: string; symbol: string; orderId: string | null }>();
+  private readonly externalConfirmationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly expiredExternalWarnings = new Set<string>();
   private readonly options: LegGuardServiceOptions;
 
   constructor(private readonly database: Database.Database, options: LegGuardServiceOptions = {}) {
     this.options = options;
     this.now = options.now ?? Date.now;
+    // Unlocking live mode retries flattens held back while locked: fetch a fresh REST snapshot,
+    // whose evaluation re-queues them (never from the positions seen before the unlock).
+    options.tradingSession?.subscribe((event) => {
+      if (event.payload.mode === 'live' && this.flattenDeferred.size > 0) this.requestConfirmation(true);
+    });
   }
 
   /** Notified after a group is unbound, so clients drop it instead of keeping a stale copy. */
@@ -436,12 +488,22 @@ export class LegGuardService {
     this.flattening.delete(id);
     this.flattenGaveUp.delete(id);
     this.latestEvaluation.delete(id);
+    this.pendingExternalReasons.delete(id);
+    this.pendingLiquidations.delete(id);
+    this.flattenDeferred.delete(id);
+    this.expiredExternalWarnings.delete(id);
+    const externalTimer = this.externalConfirmationTimers.get(id);
+    if (externalTimer) clearTimeout(externalTimer);
+    this.externalConfirmationTimers.delete(id);
     for (const listener of [...this.removedListeners]) {
       try { listener(id); } catch { /* isolated */ }
     }
   }
 
   setAutoFlatten(id: string, enabled: boolean): HedgeGroup {
+    // A repeated "enable" is not a reset: only an explicit off → on clears a give-up, so a duplicate
+    // request cannot restart a flatten while REST may still be behind the previous fill.
+    if (enabled && this.getGroup(id).autoFlattenEnabled) return this.getGroup(id);
     this.database.prepare('UPDATE hedge_groups SET auto_flatten_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id);
     this.flattenGaveUp.delete(id);
     const group = this.getGroup(id);
@@ -499,15 +561,18 @@ export class LegGuardService {
     positions?: PortfolioFuturesPosition[],
     meta?: Partial<LegGuardSnapshotMeta>,
   ): void {
+    const eventAt = this.now();
+    const eventSymbol = typeof event.payload.symbol === 'string' ? event.payload.symbol : null;
+    const beforeQuantity = eventSymbol ? this.positions.get(eventSymbol)?.quantity ?? null : null;
     if (event.channel === 'order') {
       const orderId = typeof event.payload.order_id === 'string' ? event.payload.order_id : null;
       const attribute = typeof event.payload.attribute === 'string' ? event.payload.attribute.toUpperCase() : null;
       const clientOrderId = typeof event.payload.text === 'string' ? event.payload.text : null;
       // Remember system attributes (LIQ/REDUCE/ADL) of orders this terminal did not place, so a
       // later usertrades push for the same order id can be classified precisely.
-      if (orderId && attribute && !this.localOrder(orderId, clientOrderId)) {
+      if (orderId && attribute && !this.localOrder(orderId, clientOrderId, eventSymbol)) {
         if (this.orderAttributes.size > 5_000) this.orderAttributes.clear();
-        this.orderAttributes.set(orderId, attribute);
+        this.orderAttributes.set(`${eventSymbol ?? ''}:${orderId}`, attribute);
       }
     }
     if (positions) {
@@ -521,7 +586,31 @@ export class LegGuardService {
       }
     }
     this.syncStrategyGroups();
-    this.evaluateAll('websocket', this.immediateReason(event));
+    const eventReason = this.immediateReason(event);
+    if (eventReason?.requiresRest) {
+      for (const group of this.listGroups()) {
+        if (group.leftSymbol === eventReason.symbol || group.rightSymbol === eventReason.symbol) {
+          this.rememberPendingExternal(group.id, {
+            reason: eventReason.reason,
+            symbol: eventReason.symbol,
+            eventAt,
+            beforeQuantity,
+          });
+        }
+      }
+      // A small external reduction is still audited after REST confirms it; it must not be
+      // escalated from the push alone.
+      this.requestConfirmation(true);
+    }
+    if (eventReason?.immediate) {
+      for (const group of this.listGroups()) {
+        if (group.leftSymbol === eventReason.symbol || group.rightSymbol === eventReason.symbol) {
+          this.pendingLiquidations.set(group.id, { reason: eventReason.reason, symbol: eventReason.symbol, orderId: eventReason.orderId });
+        }
+      }
+      this.requestConfirmation(true);
+    }
+    this.evaluateAll('websocket', eventReason?.immediate ? eventReason : null);
   }
 
   getGroup(id: string): HedgeGroup {
@@ -530,20 +619,34 @@ export class LegGuardService {
     return groupFromRow(row);
   }
 
-  private localOrder(orderId: string, clientOrderId: string | null): boolean {
-    const row = this.database.prepare(
+  private localOrder(
+    orderId: string | null,
+    clientOrderId: string | null,
+    symbol: string | null,
+  ): boolean {
+    // Identity is scoped to the contract: an id from another market is never "ours". Without a
+    // symbol the event cannot be scoped, so it is treated as external (fail closed).
+    if (!symbol) return false;
+    const rows = this.database.prepare(
       `SELECT id FROM execution_orders
        WHERE environment = 'live'
-         AND (remote_order_id = ? OR (? IS NOT NULL AND client_order_id = ?))
-       LIMIT 1`,
-    ).get(orderId, clientOrderId, clientOrderId) as { id: string } | undefined;
-    return row !== undefined;
+         AND symbol = ?
+         AND (
+           (? <> '' AND remote_order_id = ?)
+           OR (? <> '' AND client_order_id = ?)
+         )`,
+    ).all(
+      symbol, orderId ?? '', orderId ?? '', clientOrderId ?? '', clientOrderId ?? '',
+    ) as Array<{ id: string }>;
+    return rows.length > 0;
   }
 
   private immediateReason(event: PrivateCrossExEvent): {
     reason: string;
     symbol: string;
     orderId: string | null;
+    immediate: boolean;
+    requiresRest: boolean;
   } | null {
     const symbol = typeof event.payload.symbol === 'string' ? event.payload.symbol : '';
     if (!symbol) return null;
@@ -551,26 +654,39 @@ export class LegGuardService {
       const orderId = typeof event.payload.order_id === 'string' ? event.payload.order_id : null;
       const attribute = typeof event.payload.attribute === 'string' ? event.payload.attribute.toUpperCase() : '';
       const state = typeof event.payload.state === 'string' ? event.payload.state.toUpperCase() : '';
-      const executed = decimal(typeof event.payload.executed_qty === 'string' ? event.payload.executed_qty : '0');
       const clientOrderId = typeof event.payload.text === 'string' ? event.payload.text : null;
-      if (orderId && this.localOrder(orderId, clientOrderId)) return null;
+      // Exchange system orders (LIQ/ADL/REDUCE) are only "ours" on an exact id match.
+      if (this.localOrder(orderId, clientOrderId, symbol)) return null;
+      const executed = decimal(typeof event.payload.executed_qty === 'string' ? event.payload.executed_qty : '0');
       const filled = state === 'FILLED'
         || state === 'PARTIALLY_FILLED'
         || executed.gt(0);
       return SPECIAL_ATTRIBUTES.has(attribute) && filled
-        ? { reason: `CrossEx order attribute ${attribute}`, symbol, orderId }
+        ? {
+          reason: `CrossEx order attribute ${attribute}`,
+          symbol,
+          orderId,
+          immediate: attribute === 'LIQ',
+          requiresRest: attribute !== 'LIQ',
+        }
         : null;
     }
     if (event.channel !== 'usertrades') return null;
     const orderId = typeof event.payload.order_id === 'string' ? event.payload.order_id : null;
     const clientOrderId = typeof event.payload.text === 'string' ? event.payload.text : null;
-    if (orderId && this.localOrder(orderId, clientOrderId)) return null;
-    const attribute = orderId ? this.orderAttributes.get(orderId) : undefined;
+    const side = typeof event.payload.side === 'string' ? event.payload.side.toUpperCase() : null;
+    const attribute = orderId ? this.orderAttributes.get(`${symbol}:${orderId}`) : undefined;
+    if (this.localOrder(orderId, clientOrderId, symbol)) return null;
     if (attribute && SPECIAL_ATTRIBUTES.has(attribute)) {
-      return { reason: `CrossEx order attribute ${attribute}`, symbol, orderId };
+      return {
+        reason: `CrossEx order attribute ${attribute}`,
+        symbol,
+        orderId,
+        immediate: attribute === 'LIQ',
+        requiresRest: attribute !== 'LIQ',
+      };
     }
-    const side = typeof event.payload.side === 'string' ? event.payload.side.toUpperCase() : '';
-    if (!['BUY', 'SELL'].includes(side)) return null;
+    if (!side || !['BUY', 'SELL'].includes(side)) return null;
     const group = this.listGroups().find(
       (candidate) => candidate.leftSymbol === symbol || candidate.rightSymbol === symbol,
     );
@@ -580,7 +696,13 @@ export class LegGuardService {
       || event.payload.reduce_only === 'true'
       || event.payload.reduce_only === '1';
     return reduceOnly || directionForSide(side) !== direction
-      ? { reason: 'External reduction fill not created by this terminal', symbol, orderId }
+      ? {
+        reason: 'External reduction fill not created by this terminal',
+        symbol,
+        orderId,
+        immediate: false,
+        requiresRest: true,
+      }
       : null;
   }
 
@@ -588,11 +710,13 @@ export class LegGuardService {
     group: HedgeGroup,
     source: 'websocket' | 'rest',
     event: { reason: string; symbol: string; orderId: string | null } | null,
+    externalReason: string | null = null,
   ): LegGuardEvaluation {
     const left = this.positions.get(group.leftSymbol) ?? null;
     const right = this.positions.get(group.rightSymbol) ?? null;
     const settings = this.settings();
     const closing = this.closingSymbols();
+    const opening = this.openingStrategyIds();
     const eventReason = event
       && (event.symbol === group.leftSymbol || event.symbol === group.rightSymbol)
       ? event.reason
@@ -609,10 +733,53 @@ export class LegGuardService {
       streamHealthy: this.streamState === 'live',
       source,
       immediateReason: eventReason,
+      externalReason,
       completeSnapshot: this.snapshotMeta.completeSnapshot,
       snapshotAt: this.snapshotMeta.snapshotAt,
       closingInProgress: closing.has(group.leftSymbol) || closing.has(group.rightSymbol),
+      openingInProgress: group.sourceStrategyId !== null && opening.has(group.sourceStrategyId),
     });
+  }
+
+  private rememberPendingExternal(groupId: string, pending: PendingExternalReason): void {
+    this.clearPendingExternal(groupId);
+    this.pendingExternalReasons.set(groupId, pending);
+    const timer = setTimeout(() => {
+      if (this.pendingExternalReasons.get(groupId) !== pending) return;
+      this.expirePendingExternal(groupId, pending, true);
+    }, EXTERNAL_CONFIRMATION_TIMEOUT_MS);
+    timer.unref?.();
+    this.externalConfirmationTimers.set(groupId, timer);
+  }
+
+  private clearPendingExternal(groupId: string): void {
+    this.pendingExternalReasons.delete(groupId);
+    const timer = this.externalConfirmationTimers.get(groupId);
+    if (timer) clearTimeout(timer);
+    this.externalConfirmationTimers.delete(groupId);
+  }
+
+  private expirePendingExternal(groupId: string, pending: PendingExternalReason, recheck: boolean): void {
+    if (this.pendingExternalReasons.get(groupId) !== pending) return;
+    if (pending.confirmedDuringClose) return;
+    this.clearPendingExternal(groupId);
+    this.expiredExternalWarnings.add(groupId);
+    this.audit('leg_guard_external_unconfirmed', {
+      groupId,
+      symbol: pending.symbol,
+      eventAt: pending.eventAt,
+    });
+    if (recheck && this.groupExists(groupId)) {
+      // Re-check with the real source of the current positions: push data must never be judged as REST.
+      try { this.evaluateAll(this.snapshotMeta.source === 'rest' ? 'rest' : 'websocket'); } catch { /* The database may be closing. */ }
+    }
+  }
+
+  private externalReductionConfirmed(pending: PendingExternalReason): boolean {
+    if (pending.beforeQuantity === null) return false;
+    const current = this.positions.get(pending.symbol);
+    const currentQuantity = current ? decimal(current.quantity) : new Decimal(0);
+    return currentQuantity.lt(decimal(pending.beforeQuantity));
   }
 
   private evaluateAll(
@@ -621,7 +788,38 @@ export class LegGuardService {
   ): HedgeGroup[] {
     const evaluations: HedgeGroup[] = [];
     for (const group of this.listGroups()) {
-      let result = this.evaluateGroup(group, source, event);
+      const pendingExternal = this.pendingExternalReasons.get(group.id) ?? null;
+      let pendingUnconfirmed = pendingExternal !== null;
+      let confirmedExternalReason: string | null = null;
+      let expiredExternal = this.expiredExternalWarnings.delete(group.id);
+      if (pendingExternal && source === 'rest') {
+        if (!pendingExternal.confirmedDuringClose
+          && this.now() - pendingExternal.eventAt >= EXTERNAL_CONFIRMATION_TIMEOUT_MS) {
+          this.expirePendingExternal(group.id, pendingExternal, false);
+          expiredExternal = true;
+          pendingUnconfirmed = false;
+        } else if (this.snapshotMeta.snapshotAt > pendingExternal.eventAt
+          && this.externalReductionConfirmed(pendingExternal)) {
+          pendingUnconfirmed = false;
+          confirmedExternalReason = pendingExternal.reason;
+        } else {
+          this.requestConfirmation(true);
+        }
+      }
+      const liquidation = this.pendingLiquidations.get(group.id) ?? null;
+      let result = this.evaluateGroup(group, source, event ?? liquidation, confirmedExternalReason);
+      if (result.dataAvailable) this.pendingLiquidations.delete(group.id);
+      // An unconfirmed non-LIQ event may only raise a calm group to warning. It must never downgrade
+      // a single leg the normal rules already found (e.g. the position push arrived before the event,
+      // so the stored pre-event quantity can no longer show the reduction).
+      if (result.dataAvailable && (pendingUnconfirmed || expiredExternal) && result.status === 'normal') {
+        result = {
+          ...result,
+          status: 'warning',
+          reason: expiredExternal ? EXTERNAL_UNCONFIRMED : AWAITING_CONFIRMATION,
+          mismatchSince: null,
+        };
+      }
       if (result.dataAvailable && result.status === 'single_leg') {
         this.confirmedSingleLeg.set(group.id, result);
       } else if (result.dataAvailable) {
@@ -661,10 +859,35 @@ export class LegGuardService {
       } satisfies HedgeGroup;
       evaluations.push(updated);
       if (result.dataAvailable) this.latestEvaluation.set(group.id, updated);
+      if (source === 'rest' && result.dataAvailable && confirmedExternalReason && pendingExternal) {
+        if (result.reason === 'closing_in_progress' || (result.status === 'normal' && this.closingSymbols().has(pendingExternal.symbol))) {
+          // A deliberate close hides the evidence for now; keep it (no expiry) and judge it after the close.
+          pendingExternal.confirmedDuringClose = true;
+        } else {
+          this.clearPendingExternal(group.id);
+        }
+      }
+      if (expiredExternal && result.dataAvailable) {
+        this.expiredExternalWarnings.delete(group.id);
+      }
       if (result.dataAvailable && source === 'websocket' && result.mismatchSince !== null) this.requestConfirmation();
       for (const listener of [...this.listeners]) listener(updated);
       if (!result.dataAvailable) continue;
-      if (result.status === this.lastAlertStatus.get(group.id)) continue;
+      if (result.status !== 'single_leg') this.flattenDeferred.delete(group.id);
+      if (result.status === this.lastAlertStatus.get(group.id)) {
+        // The alert is not repeated, but a flatten held back while the stream was down or the
+        // terminal was locked is retried as soon as both are back.
+        if (result.status === 'single_leg'
+          && this.flattenDeferred.has(group.id)
+          && this.streamState === 'live'
+          && this.snapshotMeta.completeSnapshot
+          && this.options.tradingSession?.liveTradingEnabled
+          && !this.groupQueues.has(group.id)) {
+          this.flattenDeferred.delete(group.id);
+          this.enqueueGroupEffect(group, result);
+        }
+        continue;
+      }
       this.lastAlertStatus.set(group.id, result.status);
       const alert = {
         ...result,
@@ -936,6 +1159,61 @@ export class LegGuardService {
     return this.settle({ ...order, state: candidate?.state ?? order.state }, ORDER_SETTLE_TIMEOUT_MS);
   }
 
+  private async confirmFlattenExecution(
+    target: LockedFlattenTarget,
+    executedQuantity: Decimal,
+    previouslyExecuted: Decimal,
+  ): Promise<boolean> {
+    if (!executedQuantity.gt(0)) return true;
+    const expectedReduction = previouslyExecuted.plus(executedQuantity);
+    if (!this.options.refreshPositions) return false;
+    for (let poll = 0; poll < POSITION_REFRESH_MAX_POLLS; poll += 1) {
+      try {
+        await this.latestPositions();
+      } catch {
+        return false;
+      }
+      const position = this.positions.get(target.symbol);
+      const currentQuantity = position && position.direction === target.direction
+        ? decimal(position.quantity)
+        : new Decimal(0);
+      const observedReduction = target.initialQuantity.minus(currentQuantity);
+      if (observedReduction.gte(expectedReduction)) return true;
+      if (poll + 1 < POSITION_REFRESH_MAX_POLLS) await delay(POSITION_REFRESH_POLL_MS);
+    }
+    return false;
+  }
+
+  /** Fail closed: no flatten order while the private stream is down or the snapshot is incomplete. */
+  private flattenStreamReady(group: HedgeGroup, attempt: number): boolean {
+    if (this.streamState === 'live' && this.snapshotMeta.completeSnapshot) return true;
+    this.audit('leg_guard_flatten_data_unavailable', { groupId: group.id, attempt: attempt + 1, stream: this.streamState });
+    this.notifyAlert(this.alertFor(group, 'flatten_data_unavailable'));
+    return false;
+  }
+
+  /**
+   * A completed flatten order still has to show up in a fresh REST snapshot before the run ends;
+   * otherwise a re-trigger could plan from stale positions and send a second order. If it never
+   * shows up, give up until the user resets (no further orders).
+   */
+  private async finishFlatten(
+    group: HedgeGroup,
+    target: LockedFlattenTarget,
+    order: FlattenOrder,
+    amount: Decimal,
+    previouslyExecuted: Decimal,
+  ): Promise<void> {
+    const reported = decimal(order.executedQuantity);
+    const executed = order.state === 'FILLED' && !reported.gt(0) ? amount : reported;
+    if (previouslyExecuted.plus(executed).gt(target.initialResidual)
+      || !await this.confirmFlattenExecution(target, executed, previouslyExecuted)) {
+      this.audit('leg_guard_flatten_order_unresolved', { groupId: group.id, orderId: order.id });
+      this.flattenGaveUp.add(group.id);
+      this.notifyAlert(this.alertFor(group, 'flatten_order_unresolved'));
+    }
+  }
+
   private async autoFlatten(initialGroup: HedgeGroup): Promise<void> {
     if (!this.options.runtime || !this.options.tradingSession) return;
     const groupId = initialGroup.id;
@@ -943,57 +1221,90 @@ export class LegGuardService {
     this.flattening.add(groupId);
     try {
       const settings = this.settings();
+      let target: LockedFlattenTarget | null = null;
+      let cumulativeExecuted = new Decimal(0);
       for (let attempt = 0; attempt < settings.maxAttempts; attempt += 1) {
         const group = this.getGroup(groupId);
-        if (!group.autoFlattenEnabled || !this.options.tradingSession.liveTradingEnabled) return;
+        if (!group.autoFlattenEnabled) return;
+        if (!this.options.tradingSession.liveTradingEnabled || !this.flattenStreamReady(group, attempt)) {
+          if (attempt === 0) this.flattenDeferred.add(groupId);
+          return;
+        }
         await this.latestPositions();
-        const planned = this.flattenPlan(group);
-        if ('balanced' in planned) {
+        if (!target) {
+          const planned = this.flattenPlan(group);
+          if ('balanced' in planned) {
+            this.audit('leg_guard_flatten_not_needed', { groupId, attempt: attempt + 1 });
+            return;
+          }
+          if ('blocked' in planned) {
+            this.audit(`leg_guard_${planned.blocked}`, { groupId, attempt: attempt + 1 });
+            this.notifyAlert(this.alertFor(group, planned.blocked));
+            return;
+          }
+          target = {
+            symbol: planned.plan.symbol,
+            direction: planned.plan.direction,
+            side: planned.plan.side,
+            price: planned.plan.price,
+            initialResidual: planned.plan.amount,
+            initialQuantity: decimal(this.positions.get(planned.plan.symbol)?.quantity),
+          };
+        }
+        const current = this.positions.get(target.symbol);
+        if (current && current.direction !== target.direction) {
+          this.audit('leg_guard_direction_mismatch', { groupId, attempt: attempt + 1, symbol: target.symbol });
+          this.notifyAlert(this.alertFor(group, 'direction_mismatch'));
+          return;
+        }
+        const remaining = target.initialResidual.minus(cumulativeExecuted);
+        const available = current ? decimal(current.quantity) : new Decimal(0);
+        const requested = Decimal.min(remaining, available);
+        if (!requested.gt(0)) {
           this.audit('leg_guard_flatten_not_needed', { groupId, attempt: attempt + 1 });
           return;
         }
-        if ('blocked' in planned) {
-          this.audit(`leg_guard_${planned.blocked}`, { groupId, attempt: attempt + 1 });
-          this.notifyAlert(this.alertFor(group, planned.blocked));
-          return;
-        }
-        const plan = planned.plan;
-        const amount = this.roundedAmount(plan.symbol, plan.amount);
+        const amount = this.roundedAmount(target.symbol, requested);
         if (!amount) {
           this.audit('leg_guard_flatten_size_unavailable', {
             groupId,
-            symbol: plan.symbol,
-            requested: plan.amount.toString(),
+            symbol: target.symbol,
+            requested: requested.toString(),
           });
           this.notifyAlert(this.alertFor(group, 'flatten_size_unavailable'));
           return;
         }
         if (!this.options.tradingSession.liveTradingEnabled || !this.getGroup(groupId).autoFlattenEnabled) return;
+        if (!this.flattenStreamReady(group, attempt)) {
+          // Earlier fills were already confirmed on REST, so a later retry plans from fresh positions.
+          this.flattenDeferred.add(groupId);
+          return;
+        }
         const maker = attempt === 0;
         const raw = {
-          symbol: plan.symbol,
-          side: plan.side,
+          symbol: target.symbol,
+          side: target.side,
           type: maker ? 'LIMIT' : 'MARKET',
           timeInForce: maker ? 'POC' : 'IOC',
           quantity: amount.toString(),
-          ...(maker ? { price: plan.price } : {}),
+          ...(maker ? { price: target.price } : {}),
           reduceOnly: true,
-          positionSide: plan.direction,
+          positionSide: target.direction,
         };
         // Deliberately NOT riskReducing: the runtime then re-checks live mode at submit time and
         // refuses the order if trading was locked after the checks above.
         const metadata: PlaceOrderMetadata = {
           strategyId: `LEG-GUARD-${groupId}`,
-          strategyLeg: plan.direction === group.leftDirection ? 'left' : 'right',
+          strategyLeg: target.direction === group.leftDirection ? 'left' : 'right',
         };
         // Order fence: never stack a flatten on top of any order still open on this symbol (an
         // earlier flatten, a strategy order, or one left over from before a restart).
         const openOnSymbol = this.options.runtime.listOpenOrders?.()
-          .filter((open) => open.symbol === plan.symbol) ?? [];
+          .filter((open) => open.symbol === target!.symbol) ?? [];
         if (openOnSymbol.length > 0) {
           this.audit('leg_guard_flatten_open_order_exists', {
             groupId,
-            symbol: plan.symbol,
+            symbol: target.symbol,
             orderIds: openOnSymbol.map((open) => open.id),
           });
           this.notifyAlert(this.alertFor(group, 'flatten_open_order_exists'));
@@ -1002,8 +1313,8 @@ export class LegGuardService {
         this.audit('leg_guard_flatten_order_submitted', {
           groupId,
           attempt: attempt + 1,
-          symbol: plan.symbol,
-          side: plan.side,
+          symbol: target.symbol,
+          side: target.side,
           type: raw.type,
           quantity: raw.quantity,
         });
@@ -1025,17 +1336,33 @@ export class LegGuardService {
           executedQuantity: order.executedQuantity ?? '0',
           requestedQuantity: amount.toString(),
         });
-        if (order.state === 'FILLED' || decimal(order.executedQuantity).gte(amount)) return;
+        if (order.state === 'FILLED' || decimal(order.executedQuantity).gte(amount)) {
+          await this.finishFlatten(group, target, order, amount, cumulativeExecuted);
+          return;
+        }
         if (!maker) {
           // A taker order must be terminal before the next attempt: positions refreshed while it
           // is still in flight would not include its fill and the next order could over-reduce.
           const takerSettled = await this.settle(order, ORDER_SETTLE_TIMEOUT_MS);
           if (!takerSettled) {
             this.audit('leg_guard_flatten_order_unresolved', { groupId, orderId: order.id });
+            this.flattenGaveUp.add(groupId);
             this.notifyAlert(this.alertFor(group, 'flatten_order_unresolved'));
             return;
           }
-          if (takerSettled.state === 'FILLED' || decimal(takerSettled.executedQuantity).gte(amount)) return;
+          if (takerSettled.state === 'FILLED' || decimal(takerSettled.executedQuantity).gte(amount)) {
+            await this.finishFlatten(group, target, takerSettled, amount, cumulativeExecuted);
+            return;
+          }
+          const executed = decimal(takerSettled.executedQuantity);
+          if (cumulativeExecuted.plus(executed).gt(target.initialResidual)
+            || !await this.confirmFlattenExecution(target, executed, cumulativeExecuted)) {
+            this.audit('leg_guard_flatten_order_unresolved', { groupId, orderId: order.id });
+            this.flattenGaveUp.add(groupId);
+            this.notifyAlert(this.alertFor(group, 'flatten_order_unresolved'));
+            return;
+          }
+          cumulativeExecuted = cumulativeExecuted.plus(executed);
           continue;
         }
         const wait = settings.makerWaitSeconds * 1_000;
@@ -1058,10 +1385,23 @@ export class LegGuardService {
             groupId,
             orderId: order.id,
           });
+          this.flattenGaveUp.add(groupId);
           this.notifyAlert(this.alertFor(group, 'flatten_order_unresolved'));
           return;
         }
-        if (settled.state === 'FILLED' || decimal(settled.executedQuantity).gte(amount)) return;
+        if (settled.state === 'FILLED' || decimal(settled.executedQuantity).gte(amount)) {
+          await this.finishFlatten(group, target, settled, amount, cumulativeExecuted);
+          return;
+        }
+        const executed = decimal(settled.executedQuantity);
+        if (cumulativeExecuted.plus(executed).gt(target.initialResidual)
+          || !await this.confirmFlattenExecution(target, executed, cumulativeExecuted)) {
+          this.audit('leg_guard_flatten_order_unresolved', { groupId, orderId: order.id });
+          this.flattenGaveUp.add(groupId);
+          this.notifyAlert(this.alertFor(group, 'flatten_order_unresolved'));
+          return;
+        }
+        cumulativeExecuted = cumulativeExecuted.plus(executed);
       }
       this.flattenGaveUp.add(groupId);
       this.audit('leg_guard_flatten_gave_up', {
@@ -1077,6 +1417,8 @@ export class LegGuardService {
     const symbols = new Set<string>();
     for (const strategy of this.options.strategyRecords?.() ?? []) {
       if (strategy.status !== 'RUNNING') continue;
+      // A close that stopped making progress no longer hides a real single leg.
+      if (!this.recentlyProgressed(strategy)) continue;
       const config = strategy.config as Record<string, unknown> | undefined;
       if (!config) continue;
       const closePlan = config.closePlan as { targets?: Array<{ symbol?: unknown }> } | undefined;
@@ -1092,6 +1434,40 @@ export class LegGuardService {
       }
     }
     return symbols;
+  }
+
+  /** Symbols touched by a running opening pair strategy during its maker/taker fill window. */
+  private recentlyProgressed(strategy: Record<string, unknown>): boolean {
+    const updatedAt = typeof strategy.updatedAt === 'string' ? Date.parse(strategy.updatedAt) : Number.NaN;
+    return Number.isFinite(updatedAt) && this.now() - updatedAt <= OPENING_PROGRESS_WINDOW_MS;
+  }
+
+  /** Ids of opening pair strategies still filling. Only the group they created gets the bypass. */
+  private openingStrategyIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const strategy of this.options.strategyRecords?.() ?? []) {
+      if (typeof strategy.id === 'string' && this.openingSymbolsOf(strategy).length > 0) ids.add(strategy.id);
+    }
+    return ids;
+  }
+
+  private openingSymbolsOf(strategy: Record<string, unknown>): string[] {
+    if (strategy.status !== 'RUNNING') return [];
+    // Bounded: a strategy that stopped making progress no longer hides a real single leg.
+    if (!this.recentlyProgressed(strategy)) return [];
+    const config = strategy.config as Record<string, unknown> | undefined;
+    if (!config
+      || config.closePlan
+      || config.reduceOnly === true
+      || config.kind !== 'position'
+      || typeof config.leftSide !== 'string'
+      || typeof config.rightSide !== 'string') return [];
+    try {
+      const legs = legsOf(config as unknown as CreateStrategyInput);
+      return [legs.left.symbol, legs.right.symbol];
+    } catch {
+      return []; // malformed legacy config: ignore
+    }
   }
 
   private syncStrategyGroups(): void {

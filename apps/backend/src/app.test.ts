@@ -2529,6 +2529,60 @@ describe('local backend', () => {
     expect(await vault.get(DEFAULT_CREDENTIAL_PROFILE)).toBeNull();
   });
 
+  it('returns validation issues before CSRF errors and does not consume CSRF on bad payloads', async () => {
+    const { app } = await createTestApp();
+    const host = { host: '127.0.0.1:17840', 'content-type': 'application/json' };
+    const initial = await app.inject({ method: 'GET', url: '/api/leg-guard', headers: host });
+    const csrfToken = initial.json().csrfToken as string;
+    const invalid = await app.inject({
+      method: 'POST', url: '/api/leg-guard/groups',
+      headers: { ...host, 'x-gct-trading-intent': 'bind-hedge-group' },
+      payload: { csrfToken, asset: 42 },
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json()).toMatchObject({ error: 'invalid_request', issues: expect.any(Array) });
+    const valid = await app.inject({
+      method: 'POST', url: '/api/leg-guard/groups',
+      headers: { ...host, 'x-gct-trading-intent': 'bind-hedge-group' },
+      payload: {
+        csrfToken,
+        asset: 'BTC',
+        leftSymbol: 'BINANCE_FUTURE_BTC_USDT', rightSymbol: 'OKX_FUTURE_BTC_USDT',
+        leftDirection: 'LONG', rightDirection: 'SHORT', leftTargetQuantity: '1', rightTargetQuantity: '1',
+      },
+    });
+    expect(valid.statusCode).toBe(200);
+    const badCsrf = await app.inject({
+      method: 'PATCH', url: '/api/leg-guard/settings',
+      headers: { ...host, 'x-gct-trading-intent': 'update-leg-guard-settings' },
+      payload: { imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 10, maxAttempts: 3, csrfToken: 'invalid-csrf' },
+    });
+    expect(badCsrf.statusCode).toBe(400);
+    expect(badCsrf.json()).toMatchObject({ error: 'invalid_request', issues: expect.any(Array) });
+  });
+
+  it('rate-limits the three leg-guard mutation routes to twenty requests per minute', async () => {
+    const routes = [
+      { method: 'DELETE' as const, url: '/api/leg-guard/groups/invalid', intent: 'unbind-hedge-group' },
+      { method: 'PATCH' as const, url: '/api/leg-guard/groups/invalid/auto-flatten', intent: 'set-leg-guard-auto-flatten' },
+      { method: 'PATCH' as const, url: '/api/leg-guard/settings', intent: 'update-leg-guard-settings' },
+    ];
+    for (const route of routes) {
+      const { app } = await createTestApp();
+      const responses = [];
+      for (let attempt = 0; attempt < 21; attempt += 1) {
+        responses.push(await app.inject({
+          method: route.method,
+          url: route.url,
+          headers: { 'x-gct-trading-intent': route.intent, 'content-type': 'application/json' },
+          payload: {},
+        }));
+      }
+      expect(responses.slice(0, 20).every((response) => response.statusCode === 400)).toBe(true);
+      expect(responses[20]?.statusCode).toBe(429);
+    }
+  });
+
   it('protects Telegram notification settings and never exposes its token', async () => {
     const notificationFetcher = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
     const { app, database, vault } = await createTestApp({ notificationFetcher });
@@ -2546,7 +2600,8 @@ describe('local backend', () => {
       method: 'PATCH', url: '/api/notifications/settings', headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'update-notification-settings' },
       payload: { ...initial.json().settings },
     });
-    expect(missingCsrf.statusCode).toBe(403);
+    expect(missingCsrf.statusCode).toBe(400);
+    expect(missingCsrf.json()).toMatchObject({ error: 'invalid_request', issues: expect.any(Array) });
     const saved = await app.inject({
       method: 'PATCH', url: '/api/notifications/settings', headers: { ...host, 'content-type': 'application/json', 'x-gct-trading-intent': 'update-notification-settings' },
       payload: { ...initial.json().settings, enabled: true, chatId: '12345', csrfToken },

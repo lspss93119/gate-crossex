@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import type { ScannerResponse, ScannerResult, ScannerSettings } from './api.js';
-import { api, ApiError } from './api.js';
+import { api, apiErrorMessage, ApiError } from './api.js';
 import { Modal } from './leg-guard-panel.js';
 import { useLanguage } from './i18n.js';
 import type { PairedPositionPrefill } from './route-shared.js';
@@ -122,7 +122,7 @@ function SettingsDialog({ settings, onClose, onSave }: { settings: ScannerSettin
     const validationError = validateSettings(draft);
     if (validationError) { setError(validationError); return; }
     setSaving(true); setError(null);
-    try { await onSave(draft); } catch (cause) { setError(cause instanceof ApiError ? cause.code : 'scanner_settings_save_failed'); } finally { setSaving(false); }
+    try { await onSave(draft); } catch (cause) { setError(cause instanceof ApiError ? apiErrorMessage(cause) : 'scanner_settings_save_failed'); } finally { setSaving(false); }
   };
   const percentField = (key: keyof ScannerSettings, label: string, description: string, step = '0.01') => <SettingField label={t(label)} description={t(description)} value={Number(draft[key]) * 100} unit="%" step={step} min="0" onChange={(value) => setPercent(key, value)} />;
   return <Modal labelledBy="scanner-settings-title" wide onClose={onClose} className="scanner-settings-modal">
@@ -194,7 +194,7 @@ export function ScannerView({ onOpenStrategy }: { onOpenStrategy: (prefill: Pair
   const run = async () => {
     if (!response) return;
     setRunning(true); setError(null);
-    try { setResponse(await api.runScanner(response.csrfToken)); } catch (cause) { setError(cause instanceof ApiError ? cause.code : 'scanner_run_failed'); } finally { setRunning(false); }
+    try { setResponse(await api.runScanner(response.csrfToken)); } catch (cause) { setError(cause instanceof ApiError ? apiErrorMessage(cause) : 'scanner_run_failed'); } finally { setRunning(false); }
   };
   const saveSettings = async (settings: ScannerSettings) => {
     if (!response) return;

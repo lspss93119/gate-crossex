@@ -357,10 +357,13 @@ export class ScannerDataRefresher {
     // OI and candle lanes use the lower-weight market-data budget separately.
     const spacing = venue === 'BINANCE' && laneKind !== 'funding'
       ? 250 : SCANNER_VENUE_LANE_SPACING_MS[venue];
-    const wait = (this.nextStartAt.get(key) ?? 0) - this.now();
+    // Reserve the slot before sleeping so workers that wait together still start one spacing apart.
+    if (this.stopped) throw new ScannerRefreshStopped();
+    const startAt = Math.max(this.now(), this.nextStartAt.get(key) ?? 0);
+    this.nextStartAt.set(key, startAt + spacing);
+    const wait = startAt - this.now();
     if (wait > 0) await this.sleep(wait);
     if (this.stopped) throw new ScannerRefreshStopped();
-    this.nextStartAt.set(key, this.now() + spacing);
     return await task();
   }
 
@@ -422,12 +425,48 @@ export class ScannerDataRefresher {
 
   private writeFunding(symbol: string, start: number, end: number, points: readonly FundingRatePoint[]): void {
     const fetchedAt = new Date(this.now()).toISOString();
+    const returned = points
+      .filter((point) => point.timestamp > start && point.timestamp <= end && Number.isFinite(point.timestamp))
+      .sort((left, right) => left.timestamp - right.timestamp);
+    if (returned.length === 0) throw new PublicMarketDataError('INCOMPLETE_HISTORY');
+    const earliest = returned[0]!.timestamp;
+    const latest = returned.at(-1)!.timestamp;
+    const existing = readFundingHistoryCoverage(this.database, symbol);
+    // A successful HTTP response can still be a truncated page. Do not claim the gap is covered
+    // unless the response reaches the requested start, except for a newly listed symbol where the
+    // first available point legitimately starts later than the initial backfill window.
+    const nativeIntervalMs = intervalHours(symbol) * HOUR4 / 4;
+    if (existing && earliest > start + nativeIntervalMs) {
+      throw new PublicMarketDataError('INCOMPLETE_HISTORY');
+    }
+    // One missed settlement must break continuity: hourly venues get ~1.5 h, 8-hour venues ~12 h,
+    // plus a little slack for timestamp jitter.
+    const continuityLimitMs = 1.5 * nativeIntervalMs + 10 * 60_000;
+    let contiguousTo = latest;
+    let incomplete = false;
+    if (existing && earliest - existing.coveredTo > continuityLimitMs) {
+      incomplete = true;
+      contiguousTo = existing.coveredTo;
+    }
+    for (let index = 1; index < returned.length; index += 1) {
+      const previous = returned[index - 1]!.timestamp;
+      const current = returned[index]!.timestamp;
+      if (current - previous > continuityLimitMs) {
+        incomplete = true;
+        contiguousTo = existing ? Math.max(existing.coveredTo, previous) : previous;
+        break;
+      }
+    }
     const insert = this.database.prepare('INSERT OR REPLACE INTO funding_rate_history (symbol, funding_time, rate, fetched_at) VALUES (?, ?, ?, ?)');
     this.database.transaction(() => {
-      this.database.prepare('DELETE FROM funding_rate_history WHERE symbol = ? AND funding_time > ? AND funding_time <= ?').run(symbol, start, end);
-      for (const point of points) insert.run(symbol, point.timestamp, point.rate, fetchedAt);
-      this.database.prepare(`INSERT INTO funding_history_coverage (symbol, covered_from, covered_to, last_attempt_at, last_success_at, last_error_code) VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(symbol) DO UPDATE SET covered_from=MIN(covered_from, excluded.covered_from), covered_to=MAX(covered_to, excluded.covered_to), last_attempt_at=excluded.last_attempt_at, last_success_at=excluded.last_success_at, last_error_code=NULL`).run(symbol, start, end, fetchedAt, fetchedAt);
+      for (const point of returned) insert.run(symbol, point.timestamp, point.rate, fetchedAt);
+      const coveredFrom = existing?.coveredFrom ?? earliest;
+      const coveredTo = existing ? Math.max(existing.coveredTo, contiguousTo) : contiguousTo;
+      const lastSuccessAt = incomplete ? existing?.lastSuccessAt ?? null : fetchedAt;
+      const lastErrorCode = incomplete ? 'INCOMPLETE_HISTORY' : null;
+      this.database.prepare(`INSERT INTO funding_history_coverage (symbol, covered_from, covered_to, last_attempt_at, last_success_at, last_error_code) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(symbol) DO UPDATE SET covered_from=MIN(funding_history_coverage.covered_from, excluded.covered_from), covered_to=MAX(funding_history_coverage.covered_to, excluded.covered_to), last_attempt_at=excluded.last_attempt_at, last_success_at=excluded.last_success_at, last_error_code=excluded.last_error_code`).run(symbol, coveredFrom, coveredTo, fetchedAt, lastSuccessAt, lastErrorCode);
     })();
+    if (incomplete) throw new PublicMarketDataError('INCOMPLETE_HISTORY');
   }
 
   private writeCandles(symbol: string, candles: readonly Candle[]): void {

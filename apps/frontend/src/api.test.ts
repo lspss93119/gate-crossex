@@ -1,11 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { api, ApiError, connectTerminalStream, unresolvedOrdersFromError } from './api.js';
+import { api, apiErrorMessage, ApiError, connectTerminalStream, unresolvedOrdersFromError } from './api.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe('local API request coordination', () => {
+  it('keeps validation details readable for mutation forms', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      error: 'invalid_request',
+      issues: [{ path: 'enabled', message: 'Expected boolean', code: 'invalid_type' }],
+    }), { status: 400 })));
+
+    const failure: unknown = await api.runScanner('x'.repeat(40)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ApiError);
+    expect(apiErrorMessage(failure)).toBe('Invalid request: Expected boolean');
+  });
+
   it('coalesces concurrent reads of the same execution snapshot', async () => {
     let release: ((response: Response) => void) | undefined;
     const response = new Promise<Response>((resolve) => { release = resolve; });
