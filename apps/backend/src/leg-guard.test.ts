@@ -1219,6 +1219,27 @@ describe('leg guard opening with only the first leg filled', () => {
     await vi.waitFor(() => expect(pauses).toEqual(['OPEN-1']));
   });
 
+  it.each([
+    { name: 'hedged fills next to a position the user already held', right: '1', held: ['101', '1'], paused: false },
+    { name: 'a leg that lost part of its fills', right: '1', held: ['1', '0.5'], paused: true },
+    { name: 'a second leg that never filled', right: '0', held: ['101', '0'], paused: true },
+  ])('judges a long-running opening by its own fills: $name', async ({ right, held, paused }) => {
+    let clock = Date.now();
+    const pauses: string[] = [];
+    const { service } = liveService({
+      now: () => clock,
+      strategyRecords: () => [openingRecord({ right, updatedAt: clock })],
+      onStrategyPause: async (id) => { pauses.push(id); },
+    });
+    persistStrategy(service);
+    for (let minute = 0; minute <= 8; minute += 2) {
+      service.reconcile([position(LEFT, 'LONG', held[0]!), position(RIGHT, 'SHORT', held[1]!)], 'rest');
+      clock += 2 * 60_000;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pauses).toEqual(paused ? ['OPEN-1'] : []);
+  });
+
   it.each(['PAUSED', 'STOPPED', 'PAUSE_PENDING_REMOTE'])('protects an opening that became %s before the guard saw both legs', (status) => {
     const { service } = liveService({ strategyRecords: () => [openingRecord({ status })] });
     persistStrategy(service);

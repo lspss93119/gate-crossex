@@ -1519,8 +1519,18 @@ export class LegGuardService {
     if (since === undefined || this.now() - since <= OPENING_PROGRESS_WINDOW_MS) return false;
     const left = decimal(this.positions.get(group.leftSymbol)?.quantity);
     const right = decimal(this.positions.get(group.rightSymbol)?.quantity);
+    const leftLags = left.lt(right);
+    // Judge by the strategy's own fills: if they are hedged and the smaller leg still holds all of
+    // them, the difference is a position the user already had, not a reason to pause the opening.
+    const strategy = (this.options.strategyRecords?.() ?? []).find((candidate) => candidate.id === group.sourceStrategyId);
+    if (strategy) {
+      const filled = ledgerOf(strategy);
+      const [own, other] = leftLags ? [filled.left, filled.right] : [filled.right, filled.left];
+      const hedged = other.minus(own).lte(other.mul(decimal(this.settings().imbalancePct)).div(100));
+      if (hedged && (leftLags ? left : right).gte(own)) return false;
+    }
     // Dust below the lagging venue's minimum is carried into the next clip by the strategy engine.
-    return this.hedgeable(left.lt(right) ? group.leftSymbol : group.rightSymbol, left.minus(right).abs());
+    return this.hedgeable(leftLags ? group.leftSymbol : group.rightSymbol, left.minus(right).abs());
   }
 
   /** Whether the venue would accept an order of this size. Unknown constraints count as yes (fail safe). */
