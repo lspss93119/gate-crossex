@@ -288,6 +288,30 @@ describe('leg guard detection', () => {
     expect(createOrder.mock.calls[0]![0]).toMatchObject({ symbol: LEFT, side: 'SELL', quantity: '0.5', reduceOnly: true });
   });
 
+  it('retries a flatten held back while locked once live mode is unlocked, from a fresh snapshot', async () => {
+    const createOrder = vi.fn(async (raw: unknown) => ({ id: 'unlock-flatten', state: 'FILLED', executedQuantity: (raw as { quantity: string }).quantity }));
+    let flattened = false;
+    const holder: { service?: LegGuardService } = {};
+    const singleLeg = () => [position(LEFT, 'LONG', flattened ? '0.5' : '1'), position(RIGHT, 'SHORT', '0.5')];
+    const { service, session } = liveService({
+      runtime: { createOrder: async (raw: unknown) => { flattened = true; return createOrder(raw); } },
+      refreshPositions: async () => singleLeg(),
+      // The app answers a confirmation request with a REST refresh.
+      onConfirmationNeeded: () => { queueMicrotask(() => holder.service?.reconcile(singleLeg(), 'rest')); },
+    });
+    holder.service = service;
+    const group = bind(service);
+    service.setAutoFlatten(group.id, true);
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
+    session.set('readonly');
+    service.reconcile(singleLeg(), 'rest');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(createOrder).not.toHaveBeenCalled();
+    session.set('live');
+    await vi.waitFor(() => expect(createOrder).toHaveBeenCalledTimes(1));
+    expect(createOrder.mock.calls[0]![0]).toMatchObject({ symbol: LEFT, side: 'SELL', quantity: '0.5', reduceOnly: true });
+  });
+
   it('gives the opening bypass only to the group its own strategy created', () => {
     const { service } = liveService({
       strategyRecords: () => [{

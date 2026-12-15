@@ -369,6 +369,11 @@ export class LegGuardService {
   constructor(private readonly database: Database.Database, options: LegGuardServiceOptions = {}) {
     this.options = options;
     this.now = options.now ?? Date.now;
+    // Unlocking live mode retries flattens held back while locked: fetch a fresh REST snapshot,
+    // whose evaluation re-queues them (never from the positions seen before the unlock).
+    options.tradingSession?.subscribe((event) => {
+      if (event.payload.mode === 'live' && this.flattenDeferred.size > 0) this.requestConfirmation(true);
+    });
   }
 
   /** Notified after a group is unbound, so clients drop it instead of keeping a stale copy. */
