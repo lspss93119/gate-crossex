@@ -121,6 +121,7 @@ import {
   upsertPublicMarketSnapshot,
   upsertCredentialMetadata,
 } from './repositories.js';
+
 import {
   renderCredentialDeletedPage,
   renderCredentialEntryPage,
@@ -128,6 +129,17 @@ import {
   renderCredentialSwitchSuccessPage,
   type SecureCredentialLanguage,
 } from './secure-credential-page.js';
+
+type ZodParseResult = { success: true; data: unknown } | { success: false; error: z.ZodError };
+
+function invalidRequest(reply: FastifyReply, ...results: ZodParseResult[]): FastifyReply {
+  const issues = results.flatMap((result) => result.success ? [] : result.error.issues.map((issue) => ({
+    path: issue.path.join('.'),
+    message: issue.message,
+    code: issue.code,
+  })));
+  return reply.code(400).send({ error: 'invalid_request', issues });
+}
 
 const API_DOCS_RETRIEVED_AT = '2026-08-01';
 const API_DOCS_VERSION = 'Gate CrossEx REST v1.0.2 / WebSocket v1.0.0';
@@ -1821,7 +1833,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       leftDirection: HedgeGroupDirectionSchema, rightDirection: HedgeGroupDirectionSchema,
       leftTargetQuantity: z.string(), rightTargetQuantity: z.string(),
     }).safeParse(request.body);
-    if (!body.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!body.success) return invalidRequest(reply, body);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     try {
       const group = legGuard!.bindGroup(body.data);
       addAuditEvent(database, 'hedge_group_bound', { groupId: group.id, source: 'manual', asset: group.asset });
@@ -1832,13 +1845,15 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
 
   app.delete('/api/leg-guard/groups/:id', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
     preHandler: async (request, reply) => {
       if (request.headers['x-gct-trading-intent'] !== 'unbind-hedge-group') return reply.code(403).send({ error: 'missing_trading_intent' });
     },
   }, async (request, reply) => {
     const params = z.object({ id: z.string().regex(/^HG-[A-Z0-9]+$/) }).safeParse(request.params);
     const body = z.object({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
-    if (!params.success || !body.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!params.success || !body.success) return invalidRequest(reply, params, body);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     try {
       const group = legGuard!.getGroup(params.data.id);
       legGuard!.unbindGroup(group.id);
@@ -1850,13 +1865,15 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
 
   app.patch('/api/leg-guard/groups/:id/auto-flatten', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
     preHandler: async (request, reply) => {
       if (request.headers['x-gct-trading-intent'] !== 'set-leg-guard-auto-flatten') return reply.code(403).send({ error: 'missing_trading_intent' });
     },
   }, async (request, reply) => {
     const params = z.object({ id: z.string().regex(/^HG-[A-Z0-9]+$/) }).safeParse(request.params);
     const body = z.object({ csrfToken: z.string().min(20).max(200), enabled: z.boolean() }).safeParse(request.body);
-    if (!params.success || !body.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!params.success || !body.success) return invalidRequest(reply, params, body);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     try {
       const group = legGuard!.setAutoFlatten(params.data.id, body.data.enabled);
       addAuditEvent(database, 'hedge_group_auto_flatten_changed', { groupId: group.id, enabled: body.data.enabled });
@@ -1867,12 +1884,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
 
   app.patch('/api/leg-guard/settings', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
     preHandler: async (request, reply) => {
       if (request.headers['x-gct-trading-intent'] !== 'update-leg-guard-settings') return reply.code(403).send({ error: 'missing_trading_intent' });
     },
   }, async (request, reply) => {
     const parsed = LegGuardSettingsSchema.extend({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
-    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!parsed.success) return invalidRequest(reply, parsed);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     const settings = {
       imbalancePct: parsed.data.imbalancePct,
       graceSeconds: parsed.data.graceSeconds,
@@ -1897,7 +1916,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
   }, async (request, reply) => {
     const parsed = NotificationSettingsInputSchema.safeParse(request.body);
-    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!parsed.success) return invalidRequest(reply, parsed);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     const settings = {
       enabled: parsed.data.enabled,
       chatId: parsed.data.chatId,
@@ -1926,7 +1946,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
   }, async (request, reply) => {
     const parsed = NotificationTokenInputSchema.safeParse(request.body);
-    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!parsed.success) return invalidRequest(reply, parsed);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     try {
       await notificationService!.setToken(parsed.data.token);
       addAuditEvent(database, 'telegram_token_configured', { configured: true });
@@ -1949,7 +1970,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
   }, async (request, reply) => {
     const parsed = z.object({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
-    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!parsed.success) return invalidRequest(reply, parsed);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     try {
       await notificationService!.deleteToken();
       addAuditEvent(database, 'telegram_token_deleted', { configured: false });
@@ -1966,7 +1988,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
   }, async (request, reply) => {
     const parsed = z.object({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
-    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!parsed.success) return invalidRequest(reply, parsed);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     try {
       const result = await notificationService!.sendTest();
       addAuditEvent(database, 'notification_test_requested', { ok: result.ok, error: result.error ?? null });
@@ -1985,7 +2008,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
   }, async (request, reply) => {
     const parsed = z.object({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
-    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!parsed.success) return invalidRequest(reply, parsed);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     addAuditEvent(database, 'scanner_run_requested', { source: 'manual' });
     // A full first scan can take minutes. Return immediately; GET /api/scanner exposes progress
     // while the single-flight run continues in the isolated public-data service.
@@ -1999,7 +2023,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
   }, async (request, reply) => {
     const parsed = ScannerSettingsSchema.extend({ csrfToken: z.string().min(20).max(200) }).safeParse(request.body);
-    if (!parsed.success || !consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
+    if (!parsed.success) return invalidRequest(reply, parsed);
+    if (!consumeLegGuardCsrf(request, request.body)) return reply.code(403).send({ error: 'invalid_csrf' });
     const settings = ScannerSettingsSchema.parse(Object.fromEntries(Object.entries(parsed.data).filter(([key]) => key !== 'csrfToken')));
     const saved = scannerService!.updateSettings(settings);
     addAuditEvent(database, 'scanner_settings_changed', settings);

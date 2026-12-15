@@ -73,12 +73,15 @@ describe('leg guard detection', () => {
 
   it('treats an external order push followed by usertrades as external, but ignores a local order', () => {
     const alerts: string[] = [];
-    const { service } = liveService({ onLegAlert: (event) => alerts.push(event.reason ?? '') });
+    let clock = 1_000;
+    const { service } = liveService({ now: () => clock, onLegAlert: (event) => alerts.push(event.reason ?? '') });
     const group = bind(service);
     const balanced = [position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')];
-    service.reconcile(balanced, 'rest');
+    service.reconcile(balanced, 'rest', { snapshotAt: 900 });
     service.ingestEvent({ channel: 'order', payload: { order_id: 'external', symbol: group.leftSymbol, attribute: 'REDUCE', state: 'FILLED', executed_qty: '0.2' } }, balanced);
-    service.ingestEvent({ channel: 'usertrades', payload: { order_id: 'external', symbol: group.leftSymbol, side: 'SELL', qty: '0.2', price: '100', transaction_id: 't', create_time: '1' } }, [position(group.leftSymbol, 'LONG', '0.8'), position(group.rightSymbol, 'SHORT', '1')]);
+    service.ingestEvent({ channel: 'usertrades', payload: { order_id: 'external', symbol: group.leftSymbol, side: 'SELL', qty: '0.2', price: '100', transaction_id: 't', create_time: '1' } }, [position(group.leftSymbol, 'LONG', '0.8'), position(group.rightSymbol, 'SHORT', '1')], { source: 'websocket', snapshotAt: 1_000 });
+    clock = 2_000;
+    service.reconcile([position(group.leftSymbol, 'LONG', '0.8'), position(group.rightSymbol, 'SHORT', '1')], 'rest', { snapshotAt: 2_000 });
     expect(service.getGroup(group.id).status).toBe('single_leg');
     expect(alerts.filter((reason) => reason.includes('REDUCE') || reason.includes('External')).length).toBe(1);
 
@@ -92,6 +95,285 @@ describe('leg guard detection', () => {
     local.ingestEvent({ channel: 'order', payload: { order_id: 'local-order', symbol: localGroup.leftSymbol, attribute: 'REDUCE', state: 'FILLED', executed_qty: '0.2' } }, localBalanced);
     local.ingestEvent({ channel: 'usertrades', payload: { order_id: 'local-order', symbol: localGroup.leftSymbol, side: 'SELL', qty: '0.2', price: '100', transaction_id: 'local-t', create_time: '1' } }, localBalanced);
     expect(local.getGroup(localGroup.id).status).toBe('normal');
+  });
+
+  it('never lets a pending local order on the same side mask an exchange liquidation', () => {
+    const { service } = liveService();
+    const group = bind(service);
+    databaseOf(service).prepare(`INSERT INTO execution_orders
+      (id, remote_order_id, client_order_id, environment, symbol, venue, side, order_type, time_in_force,
+       quantity, price, reduce_only, state, executed_quantity, executed_average_price, strategy_id,
+       strategy_leg, strategy_clip, created_at, updated_at)
+      VALUES ('pending-same-side', NULL, 'local-client-2', 'live', ?, 'BINANCE', 'SELL', 'LIMIT', 'POC',
+       '5', '100', 1, 'PENDING_SUBMIT', '0', NULL, NULL, NULL, NULL, ?, ?)`).run(
+      group.leftSymbol, new Date().toISOString(), new Date().toISOString(),
+    );
+    const liquidated = [position(group.leftSymbol, 'LONG', '0'), position(group.rightSymbol, 'SHORT', '1')];
+    service.reconcile(balancedPair(), 'rest');
+    service.ingestEvent({
+      channel: 'order',
+      payload: { order_id: 'exchange-liq', symbol: group.leftSymbol, side: 'SELL', attribute: 'LIQ', state: 'FILLED', executed_qty: '1' },
+    }, liquidated, { source: 'websocket', completeSnapshot: true });
+    expect(service.getGroup(group.id).status).toBe('single_leg');
+  });
+
+  it('does not treat a local order that already has an exchange id as the source of a different fill', () => {
+    let clock = 1_000;
+    const { service } = liveService({ now: () => clock });
+    const group = bind(service);
+    databaseOf(service).prepare(`INSERT INTO execution_orders
+      (id, remote_order_id, client_order_id, environment, symbol, venue, side, order_type, time_in_force,
+       quantity, price, reduce_only, state, executed_quantity, executed_average_price, strategy_id,
+       strategy_leg, strategy_clip, created_at, updated_at)
+      VALUES ('acked-local', 'known-remote', 'local-client-3', 'live', ?, 'BINANCE', 'SELL', 'LIMIT', 'POC',
+       '5', '100', 1, 'OPEN', '0', NULL, NULL, NULL, NULL, ?, ?)`).run(
+      group.leftSymbol, new Date().toISOString(), new Date().toISOString(),
+    );
+    const reduced = [position(group.leftSymbol, 'LONG', '0.5'), position(group.rightSymbol, 'SHORT', '1')];
+    service.reconcile(balancedPair(), 'rest', { snapshotAt: 900 });
+    service.ingestEvent({
+      channel: 'usertrades',
+      payload: { order_id: 'someone-else', symbol: group.leftSymbol, side: 'SELL', qty: '0.5', price: '100', reduce_only: true },
+    }, reduced, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    clock = 2_000;
+    service.reconcile(reduced, 'rest', { snapshotAt: 2_000 });
+    expect(service.getGroup(group.id).status).toBe('single_leg');
+  });
+
+  it('does not let an unmatched pending-submit fill latch, but detects a different external fill', () => {
+    let clock = 1_000;
+    const { service } = liveService({ now: () => clock });
+    const group = bind(service);
+    databaseOf(service).prepare(`INSERT INTO execution_orders
+      (id, remote_order_id, client_order_id, environment, symbol, venue, side, order_type, time_in_force,
+       quantity, price, reduce_only, state, executed_quantity, executed_average_price, strategy_id,
+       strategy_leg, strategy_clip, created_at, updated_at)
+      VALUES ('pending-local', NULL, 'local-client', 'live', ?, 'BINANCE', 'SELL', 'LIMIT', 'POC',
+       '0.2', '100', 1, 'PENDING_SUBMIT', '0', NULL, NULL, NULL, NULL, ?, ?)`).run(
+      group.leftSymbol, new Date().toISOString(), new Date().toISOString(),
+    );
+    const balanced = [position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')];
+    service.reconcile(balanced, 'rest', { snapshotAt: 900 });
+    service.ingestEvent({
+      channel: 'usertrades',
+      payload: { order_id: 'remote-before-ack', symbol: group.leftSymbol, side: 'SELL', qty: '0.2', price: '100' },
+    }, balanced, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    clock = 2_000;
+    service.reconcile(balanced, 'rest', { snapshotAt: 2_000 });
+    expect(service.getGroup(group.id).status).not.toBe('single_leg');
+
+    clock = 1_000;
+    const external = liveService({ now: () => clock }).service;
+    const externalGroup = bind(external);
+    databaseOf(external).prepare(`INSERT INTO execution_orders
+      (id, remote_order_id, client_order_id, environment, symbol, venue, side, order_type, time_in_force,
+       quantity, price, reduce_only, state, executed_quantity, executed_average_price, strategy_id,
+       strategy_leg, strategy_clip, created_at, updated_at)
+      VALUES ('pending-local-2', NULL, 'local-client-2', 'live', ?, 'BINANCE', 'SELL', 'LIMIT', 'POC',
+       '0.2', '100', 1, 'PENDING_SUBMIT', '0', NULL, NULL, NULL, NULL, ?, ?)`).run(
+      externalGroup.leftSymbol, new Date().toISOString(), new Date().toISOString(),
+    );
+    external.reconcile(balanced, 'rest', { snapshotAt: 900 });
+    const reduced = [position(externalGroup.leftSymbol, 'LONG', '0.8'), position(externalGroup.rightSymbol, 'SHORT', '1')];
+    external.ingestEvent({
+      channel: 'usertrades',
+      payload: { order_id: 'different-external', symbol: externalGroup.leftSymbol, side: 'SELL', qty: '0.2', price: '100' },
+    }, reduced, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    clock = 2_000;
+    external.reconcile(reduced, 'rest', { snapshotAt: 2_000 });
+    expect(external.getGroup(externalGroup.id).status).toBe('single_leg');
+  });
+
+  it('waits for REST before escalating a small REDUCE fill and only warns below threshold', () => {
+    const pauses: string[] = [];
+    let clock = 1_000;
+    const { service } = liveService({ now: () => clock, onStrategyPause: async (id) => { pauses.push(id); } });
+    const group = bind(service);
+    const slightlyImbalanced = [position(group.leftSymbol, 'LONG', '0.97'), position(group.rightSymbol, 'SHORT', '1')];
+    service.reconcile(balancedPair(), 'rest', { snapshotAt: 900 });
+    service.ingestEvent({
+      channel: 'order',
+      payload: { order_id: 'external-reduce', symbol: group.leftSymbol, side: 'SELL', attribute: 'REDUCE', state: 'FILLED', executed_qty: '0.03' },
+    }, slightlyImbalanced, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    expect(service.getGroup(group.id).status).not.toBe('single_leg');
+    clock = 2_000;
+    service.reconcile(slightlyImbalanced, 'rest', { snapshotAt: 2_000 });
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'warning', reason: 'CrossEx order attribute REDUCE' });
+    expect(pauses).toHaveLength(0);
+  });
+
+  it('keeps an external reduction pending across stale and lagging REST snapshots', () => {
+    let clock = 1_000;
+    let confirmations = 0;
+    const { service } = liveService({ now: () => clock, onConfirmationNeeded: () => { confirmations += 1; } });
+    const group = bind(service);
+    const balanced = [position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')];
+    const reduced = [position(group.leftSymbol, 'LONG', '0.8'), position(group.rightSymbol, 'SHORT', '1')];
+    service.reconcile(balanced, 'rest', { snapshotAt: 900 });
+    service.ingestEvent({
+      channel: 'usertrades',
+      payload: { order_id: 'lagging-external', symbol: group.leftSymbol, side: 'SELL', qty: '0.2', price: '100' },
+    }, reduced, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    expect(service.currentGroups()[0]?.status).toBe('warning');
+
+    clock = 1_500;
+    service.reconcile(balanced, 'rest', { snapshotAt: 1_000 });
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'warning', reason: AWAITING_CONFIRMATION });
+    clock = 2_000;
+    service.reconcile(balanced, 'rest', { snapshotAt: 1_500 });
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'warning', reason: AWAITING_CONFIRMATION });
+    expect(confirmations).toBeGreaterThan(1);
+
+    clock = 3_000;
+    service.reconcile(reduced, 'rest', { snapshotAt: 3_000 });
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: 'External reduction fill not created by this terminal' });
+  });
+
+  it('does not let a pending external event hide a single leg the normal rules already confirm', () => {
+    let clock = 1_000;
+    const { service } = liveService({ now: () => clock });
+    const group = bind(service);
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
+    const balanced = [position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')];
+    const missing = [position(group.leftSymbol, 'LONG', '0'), position(group.rightSymbol, 'SHORT', '1')];
+    service.reconcile(balanced, 'rest', { snapshotAt: 900 });
+    // The position push arrives first, so the stored pre-event quantity is already 0.
+    service.ingestEvent({ channel: 'position', payload: { symbol: group.leftSymbol } }, missing,
+      { source: 'websocket', completeSnapshot: true, snapshotAt: 950 });
+    service.ingestEvent({
+      channel: 'usertrades',
+      payload: { order_id: 'adl-after-push', symbol: group.leftSymbol, side: 'SELL', qty: '1', price: '100' },
+    }, missing, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    clock = 2_000;
+    service.reconcile(missing, 'rest', { snapshotAt: 2_000 });
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+  });
+
+  it('sends no flatten order once the private stream drops after the flatten was queued', async () => {
+    const audit: string[] = [];
+    const createOrder = vi.fn(async () => ({ id: 'must-not-send', state: 'FILLED', executedQuantity: '0.5' }));
+    const holder: { service?: LegGuardService } = {};
+    const { service } = liveService({
+      runtime: { createOrder },
+      onAudit: (event) => audit.push(event),
+      // The stream drops while the flatten re-reads positions.
+      refreshPositions: async () => { holder.service?.setStreamStatus('disconnected'); return [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')]; },
+    });
+    holder.service = service;
+    const group = bind(service);
+    service.setAutoFlatten(group.id, true);
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')], 'rest');
+    await vi.waitFor(() => expect(audit).toContain('leg_guard_flatten_data_unavailable'));
+    expect(createOrder).not.toHaveBeenCalled();
+  });
+
+  it('gives the opening bypass only to the group its own strategy created', () => {
+    const { service } = liveService({
+      strategyRecords: () => [{
+        id: 'OTHER-PAIR', status: 'RUNNING', kind: 'position', updatedAt: new Date().toISOString(),
+        config: { kind: 'position', leftVenue: 'BINANCE', rightVenue: 'OKX', asset: 'BTC', leftSide: 'BUY', rightSide: 'SELL', totalAmount: '1', reduceOnly: false },
+      }],
+    });
+    bind(service); // manual group on the same symbols, not created by OTHER-PAIR
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')], 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+  });
+
+  it('re-judges an external reduction confirmed during a deliberate close once the close ends', () => {
+    let clock = 1_000;
+    let closing = true;
+    const { service } = liveService({
+      now: () => clock,
+      strategyRecords: () => closing ? [{ id: 'CLOSE-1', status: 'RUNNING', updatedAt: new Date().toISOString(), config: { closePlan: { targets: [{ symbol: LEFT }] } } }] : [],
+    });
+    bind(service);
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
+    const before = [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '1')];
+    const after = [position(LEFT, 'LONG', '0.5'), position(RIGHT, 'SHORT', '1')];
+    service.reconcile(before, 'rest', { snapshotAt: 900 });
+    service.ingestEvent({ channel: 'order', payload: { order_id: 'adl-close', symbol: LEFT, attribute: 'ADL', state: 'FILLED', executed_qty: '0.5' } },
+      after, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    clock = 2_000;
+    service.reconcile(after, 'rest', { snapshotAt: 2_000 });
+    expect(service.currentGroups()[0]?.status).toBe('warning');
+    clock = 120_000; // well past the 60 s confirmation window
+    closing = false;
+    service.reconcile(after, 'rest', { snapshotAt: 120_000 });
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: 'CrossEx order attribute ADL' });
+  });
+
+  it('stops treating an opening pair as filling once it has made no progress for five minutes', () => {
+    const { service } = liveService({
+      strategyRecords: () => [{
+        id: 'PAIR-STUCK', status: 'RUNNING', kind: 'position', updatedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        config: { kind: 'position', leftVenue: 'BINANCE', rightVenue: 'OKX', asset: 'BTC', leftSide: 'BUY', rightSide: 'SELL', totalAmount: '1', reduceOnly: false },
+      }],
+    });
+    bind(service);
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')], 'rest');
+    expect(service.currentGroups()[0]?.status).toBe('single_leg');
+  });
+
+  it('keeps LIQ evidence that arrives before a complete snapshot and applies it afterwards', () => {
+    let confirmations = 0;
+    const { service } = liveService({ onConfirmationNeeded: () => { confirmations += 1; } });
+    bind(service);
+    const afterLiq = [position(LEFT, 'LONG', '0'), position(RIGHT, 'SHORT', '1')];
+    service.ingestEvent({ channel: 'order', payload: { order_id: 'early-liq', symbol: LEFT, attribute: 'LIQ', state: 'FILLED', executed_qty: '1' } },
+      afterLiq, { source: 'websocket', completeSnapshot: false });
+    expect(confirmations).toBeGreaterThan(0);
+    service.reconcile(afterLiq, 'rest', { completeSnapshot: true });
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: 'CrossEx order attribute LIQ' });
+  });
+
+  it('does not end a flatten run on a filled order until REST shows it, and sends nothing more', async () => {
+    const audit: string[] = [];
+    const createOrder = vi.fn(async (raw: unknown) => ({ id: `filled-${createOrder.mock.calls.length}`, state: 'FILLED', executedQuantity: (raw as { quantity: string }).quantity }));
+    const { service } = liveService({
+      runtime: { createOrder },
+      onAudit: (event) => audit.push(event),
+      // REST keeps returning the pre-fill positions.
+      refreshPositions: async () => [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')],
+    });
+    const group = bind(service);
+    service.setAutoFlatten(group.id, true);
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 3 });
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')], 'rest');
+    await vi.waitFor(() => expect(audit).toContain('leg_guard_flatten_order_unresolved'), { timeout: 8_000 });
+    service.setAutoFlatten(group.id, true);
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')], 'rest');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(createOrder).toHaveBeenCalledTimes(1);
+  }, 10_000);
+
+  it('expires an unconfirmed external reduction after sixty seconds without flattening', () => {
+    vi.useFakeTimers();
+    try {
+      let clock = 1_000;
+      const audit: string[] = [];
+      const createOrder = vi.fn(async () => ({ id: 'must-not-send', state: 'FILLED', executedQuantity: '1' }));
+      const { service } = liveService({ now: () => clock, runtime: { createOrder }, onAudit: (event) => audit.push(event) });
+      const group = bind(service);
+      service.setAutoFlatten(group.id, true);
+      const balanced = [position(group.leftSymbol, 'LONG', '1'), position(group.rightSymbol, 'SHORT', '1')];
+      const reduced = [position(group.leftSymbol, 'LONG', '0.8'), position(group.rightSymbol, 'SHORT', '1')];
+      service.reconcile(balanced, 'rest', { snapshotAt: 900 });
+      service.ingestEvent({
+        channel: 'usertrades',
+        payload: { order_id: 'timeout-external', symbol: group.leftSymbol, side: 'SELL', qty: '0.2', price: '100' },
+      }, reduced, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+      clock = 61_000;
+      vi.advanceTimersByTime(60_000);
+      // Only push data shows the reduction, so it stays a warning; the expiry is audited and nothing is sent.
+      expect(service.currentGroups()[0]?.status).toBe('warning');
+      expect(audit).toContain('leg_guard_external_unconfirmed');
+      expect(createOrder).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('lets a real single leg outrank a high ADL warning', () => {
@@ -345,13 +627,15 @@ describe('leg guard automatic flattening', () => {
     });
     const alerts: Array<{ reason: string | null; leftQuantity: string; rightQuantity: string }> = [];
     const marketData = vi.fn(() => ({ bestBid: '99', bestAsk: '101', markPrice: '100' }));
+    const hyperliquid = 'HYPERLIQUID_FUTURE_BTC_USDC';
+    const gate = 'GATE_FUTURE_BTC_USDT';
     const { service } = liveService({
       runtime: { createOrder },
       marketData,
       onLegAlert: (event) => alerts.push(event),
+      // After the flatten fill, a fresh REST snapshot shows the Gate leg gone (required before the run ends).
+      refreshPositions: async () => calls.length > 0 ? [] : [position(gate, 'SHORT', '1')],
     });
-    const hyperliquid = 'HYPERLIQUID_FUTURE_BTC_USDC';
-    const gate = 'GATE_FUTURE_BTC_USDT';
     instrument(databaseOf(service), hyperliquid);
     instrument(databaseOf(service), gate);
     const group = bind(service, hyperliquid, gate);
@@ -408,15 +692,18 @@ describe('leg guard automatic flattening', () => {
       state: 'FILLED',
       executedQuantity: (raw as { quantity: string }).quantity,
     }));
-    const { service } = liveService({ runtime: { createOrder } });
+    let clock = 1_000;
+    const { service } = liveService({ now: () => clock, runtime: { createOrder } });
     const group = bind(service, LEFT, RIGHT, '1', '2');
     service.setAutoFlatten(group.id, true);
     service.updateSettings({ imbalancePct: '5', graceSeconds: 30, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 1 });
-    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '2')], 'rest');
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '2')], 'rest', { snapshotAt: 900 });
     service.ingestEvent({
       channel: 'order',
       payload: { order_id: 'adl-partial', symbol: LEFT, attribute: 'ADL', state: 'PARTIALLY_FILLED', executed_qty: '0.5' },
-    }, [position(LEFT, 'LONG', '0.5'), position(RIGHT, 'SHORT', '2')], { source: 'websocket', completeSnapshot: true });
+    }, [position(LEFT, 'LONG', '0.5'), position(RIGHT, 'SHORT', '2')], { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    clock = 2_000;
+    service.reconcile([position(LEFT, 'LONG', '0.5'), position(RIGHT, 'SHORT', '2')], 'rest', { snapshotAt: 2_000 });
     await vi.waitFor(() => expect(createOrder).toHaveBeenCalledTimes(1));
     expect(createOrder.mock.calls[0]?.[0]).toMatchObject({
       symbol: RIGHT,
@@ -491,14 +778,39 @@ describe('leg guard automatic flattening', () => {
     const audit: unknown[] = [];
     const { service } = liveService({ runtime, onAudit: (event, details) => audit.push({ event, details }), refreshPositions: async () => {
       refreshed.calls += 1;
-      return refreshed.calls === 1 ? [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0')] : [position(LEFT, 'LONG', '0.6'), position(RIGHT, 'SHORT', '0')];
+      return refreshed.calls === 1 ? [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0')] : [position(LEFT, 'LONG', '0.6'), position(RIGHT, 'SHORT', '0.9')];
     } });
     const group = bind(service); service.setAutoFlatten(group.id, true); service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
     service.reconcile(refreshed.current, 'rest');
     await vi.waitFor(() => expect(createOrder).toHaveBeenCalledTimes(2)).catch(() => { throw new Error(JSON.stringify({ audit, calls: createOrder.mock.calls, results: createOrder.mock.results })); });
-    expect(createOrder.mock.calls[1]?.[0]).toMatchObject({ quantity: '0.6', type: 'MARKET' });
+    expect(createOrder.mock.calls[1]?.[0]).toMatchObject({ symbol: LEFT, quantity: '0.6', type: 'MARKET' });
     expect((createOrder.mock.calls[0] as unknown[] | undefined)?.[1]).toMatchObject({ strategyId: `LEG-GUARD-${group.id}` });
   });
+
+  it('stops after a partial maker fill when REST lags, without touching the other leg', async () => {
+    const calls: unknown[] = [];
+    const audit: string[] = [];
+    const createOrder = vi.fn(async (raw: unknown) => {
+      calls.push(raw);
+      return { id: 'lagging-maker', state: 'OPEN', executedQuantity: '0' };
+    });
+    const runtime: LegGuardOrderRuntime = {
+      createOrder,
+      cancelOrder: async () => ({ state: 'CANCELLED', executedQuantity: '0.4' }),
+    };
+    const { service } = liveService({
+      runtime,
+      onAudit: (event) => audit.push(event),
+      refreshPositions: async () => [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0')],
+    });
+    const group = bind(service);
+    service.setAutoFlatten(group.id, true);
+    service.updateSettings({ imbalancePct: '5', graceSeconds: 0, adlWarnRank: 4, makerWaitSeconds: 0, maxAttempts: 2 });
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0')], 'rest');
+    await vi.waitFor(() => expect(audit).toContain('leg_guard_flatten_order_unresolved'), { timeout: 8_000 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ symbol: LEFT, quantity: '1', reduceOnly: true });
+  }, 10_000);
 
   it('does not send a second order when maker cancellation is unresolved', async () => {
     const createOrder = vi.fn(async () => ({ id: 'open', state: 'OPEN', executedQuantity: '0' }));
@@ -642,7 +954,7 @@ describe('leg guard automatic flattening', () => {
       runtime: { createOrder },
       strategyRecords: () => [{
         id: 'CLOSE-1',
-        status: 'RUNNING',
+        status: 'RUNNING', updatedAt: new Date().toISOString(),
         kind: 'position',
         config: { closePlan: { targets: [{ symbol: LEFT }, { symbol: RIGHT }] } },
       }],
@@ -659,7 +971,7 @@ describe('leg guard automatic flattening', () => {
   it('still escalates a LIQ during a terminal close', () => {
     const { service } = liveService({
       strategyRecords: () => [{
-        id: 'CLOSE-1', status: 'RUNNING', kind: 'position', config: { closePlan: { targets: [{ symbol: LEFT }] } },
+        id: 'CLOSE-1', status: 'RUNNING', updatedAt: new Date().toISOString(), kind: 'position', config: { closePlan: { targets: [{ symbol: LEFT }] } },
       }],
     });
     const group = bind(service);
@@ -671,15 +983,75 @@ describe('leg guard automatic flattening', () => {
     expect(service.getGroup(group.id).status).toBe('single_leg');
   });
 
+  it('keeps a running opening pair in warning while the second leg is delayed', async () => {
+    const pauses: string[] = [];
+    const createOrder = vi.fn(async () => ({ id: 'must-not-send', state: 'FILLED', executedQuantity: '1' }));
+    const { service } = liveService({
+      runtime: { createOrder },
+      onStrategyPause: async (id) => { pauses.push(id); },
+      strategyRecords: () => [{
+        id: 'PAIR-RUNNING', status: 'RUNNING', kind: 'position', updatedAt: new Date().toISOString(),
+        config: { kind: 'position', leftVenue: 'BINANCE', rightVenue: 'OKX', asset: 'BTC', leftSide: 'BUY', rightSide: 'SELL', totalAmount: '1', reduceOnly: false },
+      }],
+    });
+    const now = new Date().toISOString();
+    databaseOf(service).prepare(`INSERT INTO execution_strategies (id, kind, environment, status, config_json, created_at, updated_at)
+      VALUES ('PAIR-RUNNING', 'position', 'live', 'RUNNING', '{}', ?, ?)`).run(now, now);
+    service.reconcile(balancedPair(), 'rest');
+    const group = service.listGroups()[0]!;
+    service.setAutoFlatten(group.id, true);
+    service.reconcile([position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '0.5')], 'rest');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'warning', reason: 'opening_in_progress' });
+    expect(createOrder).not.toHaveBeenCalled();
+    expect(pauses).toHaveLength(0);
+  });
+
+  it('lets a REST-confirmed ADL reduction outrank opening-in-progress warning', async () => {
+    let clock = 1_000;
+    const pauses: string[] = [];
+    const { service } = liveService({
+      now: () => clock,
+      onStrategyPause: async (id) => { pauses.push(id); },
+      strategyRecords: () => [{
+        id: 'PAIR-ADL', status: 'RUNNING', kind: 'position',
+        config: { kind: 'position', leftVenue: 'BINANCE', rightVenue: 'OKX', asset: 'BTC', leftSide: 'BUY', rightSide: 'SELL', totalAmount: '1', reduceOnly: false },
+      }],
+    });
+    const now = new Date().toISOString();
+    databaseOf(service).prepare(`INSERT INTO execution_strategies (id, kind, environment, status, config_json, created_at, updated_at)
+      VALUES ('PAIR-ADL', 'position', 'live', 'RUNNING', '{}', ?, ?)`).run(now, now);
+    const balanced = [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '1')];
+    const reduced = [position(LEFT, 'LONG', '0'), position(RIGHT, 'SHORT', '1')];
+    service.reconcile(balanced, 'rest', { snapshotAt: 900 });
+    const group = service.listGroups()[0]!;
+    service.ingestEvent({
+      channel: 'order',
+      payload: { order_id: 'opening-adl', symbol: LEFT, attribute: 'ADL', state: 'FILLED', executed_qty: '1' },
+    }, reduced, { source: 'websocket', completeSnapshot: true, snapshotAt: 1_000 });
+    expect(service.currentGroups()[0]?.status).toBe('warning');
+    clock = 2_000;
+    service.reconcile(reduced, 'rest', { snapshotAt: 2_000 });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(service.currentGroups()[0]).toMatchObject({ status: 'single_leg', reason: 'CrossEx order attribute ADL' });
+    expect(pauses).toContain('PAIR-ADL');
+    expect(group.status).toBe('normal');
+  });
+
   it('classifies a usertrades fill by the system attribute of its external order', () => {
     const alerts: string[] = [];
-    const { service } = liveService({ onLegAlert: (event) => alerts.push(event.reason ?? '') });
+    let clock = 1_000;
+    const { service } = liveService({ now: () => clock, onLegAlert: (event) => alerts.push(event.reason ?? '') });
     bind(service);
     const balanced = [position(LEFT, 'LONG', '1'), position(RIGHT, 'SHORT', '1')];
-    service.reconcile(balanced, 'rest');
+    const reduced = [position(LEFT, 'LONG', '0.5'), position(RIGHT, 'SHORT', '1')];
+    service.reconcile(balanced, 'rest', { snapshotAt: 900 });
     // The order push carries no fill yet, so only the usertrades push can trigger.
-    service.ingestEvent({ channel: 'order', payload: { order_id: 'adl-1', symbol: LEFT, attribute: 'ADL', state: 'OPEN' } }, balanced);
-    service.ingestEvent({ channel: 'usertrades', payload: { order_id: 'adl-1', symbol: LEFT, side: 'BUY' } }, balanced);
+    service.ingestEvent({ channel: 'order', payload: { order_id: 'adl-1', symbol: LEFT, attribute: 'ADL', state: 'OPEN' } }, balanced, { source: 'websocket', snapshotAt: 1_000 });
+    service.ingestEvent({ channel: 'usertrades', payload: { order_id: 'adl-1', symbol: LEFT, side: 'BUY' } }, reduced, { source: 'websocket', snapshotAt: 1_000 });
+    expect(alerts).not.toContain('CrossEx order attribute ADL');
+    clock = 2_000;
+    service.reconcile(reduced, 'rest', { snapshotAt: 2_000 });
     expect(alerts).toContain('CrossEx order attribute ADL');
   });
 
