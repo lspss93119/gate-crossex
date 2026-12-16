@@ -8,7 +8,7 @@ import { telegramStatusKey, telegramTestErrorMessageKey } from './telegram-setti
 const base: NotificationResponse = {
   settings: {
     enabled: false, chatId: null, legGuard: true, fillsStrategy: true, fundingFlip: true,
-    scannerHit: true, exitRule: true, dedupeMinutes: 30, fundingFlipCount: 3,
+    scannerHit: false, scannerTarget: false, exitRule: true, dedupeMinutes: 30, fundingFlipCount: 3,
   },
   tokenConfigured: false, lastTestAt: null, lastTestOk: null, csrfToken: 'x'.repeat(40),
 };
@@ -29,6 +29,8 @@ describe('TelegramSettingsDialog', () => {
     expect(html).toContain('Your Chat ID');
     expect(html).toContain('Send a test message');
     expect(html).toContain('Scanner hits');
+    expect(html).toContain('Scanner target alerts');
+    expect(html).toContain('Notify when a pair last marked Wait for spread reaches its target spread.');
     expect(html).toContain('Exit rules');
     expect(html).toMatch(/<div class="telegram-toggle-row"><div><strong>Scanner hits/);
     expect(html).toMatch(/Exit rules[\s\S]*?type="checkbox" disabled=""/);

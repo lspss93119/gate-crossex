@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calculateScannerMetrics, hasRequiredFundingHistory, type ScannerCandle, type ScannerFundingPoint } from './scanner-metrics.js';
+import { calculateScannerMetrics, hasRequiredFundingHistory, inferCurrentSettlementIntervalHours, MAX_OPEN_COST, positiveFundingHours, type ScannerCandle, type ScannerFundingPoint } from './scanner-metrics.js';
 
 const HOUR = 60 * 60_000;
 const DAY = 24 * HOUR;
@@ -56,11 +56,16 @@ describe('scanner metrics', () => {
 
   it('excludes insufficient data, gaps, and a >100% price range', () => {
     const base = input();
-    expect(calculateScannerMetrics({ ...base, shortFunding: { points: base.shortFunding.points.slice(-20) } }).excludedReason).toBe('insufficient_history');
+    const newListing = calculateScannerMetrics({ ...base, shortFunding: { points: base.shortFunding.points.slice(-20) } });
+    expect(newListing.excludedReason).toBe('insufficient_history');
+    expect(newListing.reason?.code).toBe('new_listing');
     const gap = base.shortFunding.points.filter((point) => point.timestamp < now - 20 * HOUR || point.timestamp > now - 12 * HOUR);
     expect(calculateScannerMetrics({ ...base, shortFunding: { points: gap, coverageFrom: now - 30 * DAY, coverageTo: now } }).excludedReason).toBe('funding_gap');
     const volatile = base.shortCandles.map((candle, index) => index === 170 ? { ...candle, high: 250 } : candle);
     expect(calculateScannerMetrics({ ...base, shortCandles: volatile }).excludedReason).toBe('price_volatility');
+    const missingPrice = calculateScannerMetrics({ ...base, shortPriceUnavailable: true });
+    expect(missingPrice.excludedReason).toBe('data_unavailable');
+    expect(missingPrice.reason?.code).toBe('excluded');
   });
 
   it('handles mixed 1h/4h/8h intervals and single-sided signed rates', () => {
@@ -130,5 +135,79 @@ describe('scanner metrics', () => {
     expect(hasRequiredFundingHistory(makeSeries(29, 8), now, 30)).toBe(false);
     expect(hasRequiredFundingHistory(makeSeries(31, 4), now, 30)).toBe(true);
     expect(hasRequiredFundingHistory(makeSeries(180, 1), now, 30)).toBe(true);
+  });
+
+  it('uses live bid/ask quotes for spread and cost, with safe fallback for invalid quotes', () => {
+    const live = calculateScannerMetrics(input({
+      shortQuote: { bid: 110, ask: 110 }, longQuote: { bid: 100, ask: 100 },
+      settings: { ...settings, feeRoundTrip: MAX_OPEN_COST },
+    }));
+    expect(live.priceIsLive).toBe(true);
+    expect(live.costIsLive).toBe(true);
+    expect(live.currentSpread).toBeCloseTo(0.1);
+    expect(live.roundTripCost).toBe(MAX_OPEN_COST);
+    expect(live.verdict).toBe('可开');
+
+    const fallback = calculateScannerMetrics(input({ shortQuote: { bid: 0, ask: 110 }, longQuote: { bid: 100, ask: 100 } }));
+    expect(fallback.priceIsLive).toBe(false);
+    expect(fallback.currentSpread).toBeCloseTo(0.1);
+    expect(fallback.roundTripCost).toBe(settings.roundTripCost);
+    const oneSided = calculateScannerMetrics(input({ shortQuote: { bid: 110, ask: 110 } }));
+    expect(oneSided.priceIsLive).toBe(false);
+    const crossed = calculateScannerMetrics(input({ shortQuote: { bid: 111, ask: 110 }, longQuote: { bid: 100, ask: 100 } }));
+    expect(crossed.priceIsLive).toBe(false);
+  });
+
+  it('keeps an equivalent-spread pair at observe when the estimate is below minimum', () => {
+    const lowRate = fixture(0.00004);
+    const long = fixture(0);
+    const result = calculateScannerMetrics(input({
+      shortFunding: { points: lowRate.funding }, longFunding: { points: long.funding },
+      shortCandles: lowRate.candles.map((candle, index) => ({ ...candle, close: index === lowRate.candles.length - 1 ? 90 : 110 })),
+      longCandles: long.candles.map((candle) => ({ ...candle, close: 100 })),
+      settings: { ...settings, sustainDelta7d24h: 0, sustainNetPer8h: 0, entry24h: 0, minEstimatedNet: 0.002 },
+    }));
+    expect(result.score).toBe(4);
+    expect(result.estimatedNet7d).toBeLessThan(settings.minEstimatedNet);
+    expect(result.verdict).toBe('观察');
+  });
+
+  it('keeps the reason priority stable from entry gate through cost, estimate, and spread', () => {
+    expect(calculateScannerMetrics(input({ shortFunding: { points: fixture(0.00001).funding } })).reason?.code).toBe('entry_gate');
+    expect(calculateScannerMetrics(input({ shortFunding: { points: fixture(0.0008, 0.00001).funding }, longFunding: { points: fixture(0).funding } })).reason?.code).toBe('cooling');
+    expect(calculateScannerMetrics(input({
+      shortQuote: { bid: 100, ask: 101 }, longQuote: { bid: 100, ask: 100 },
+      settings: { ...settings, minEstimatedNet: -1 },
+    })).reason?.code).toBe('cost_too_high');
+    expect(calculateScannerMetrics(input({ settings: { ...settings, minEstimatedNet: 1 } })).reason?.code).toBe('estimate_too_low');
+    const short = fixture();
+    const long = fixture(0);
+    expect(calculateScannerMetrics(input({
+      shortCandles: short.candles.map((candle, index) => ({ ...candle, close: index === short.candles.length - 1 ? 90 : 110 })),
+      longCandles: long.candles.map((candle) => ({ ...candle, close: 100 })),
+    })).reason?.code).toBe('spread_below_mean');
+  });
+
+  it('infers current intervals and integrates mixed 1h/8h streaks without interpolating gaps', () => {
+    const start = now - 24 * HOUR;
+    const hourly = Array.from({ length: 25 }, (_, index) => ({ timestamp: start + index * HOUR, rate: 0.0001 }));
+    const eightHourly = Array.from({ length: 4 }, (_, index) => ({ timestamp: start + (index + 1) * 8 * HOUR, rate: 0 }));
+    expect(inferCurrentSettlementIntervalHours(hourly)).toBe(1);
+    expect(inferCurrentSettlementIntervalHours(eightHourly)).toBe(8);
+    expect(positiveFundingHours(hourly, eightHourly)).toEqual({ positiveHours: 24, positiveHoursCapped: true });
+
+    const gapStart = now - 56 * HOUR;
+    const longWithGap = [8, 16, 32, 40, 48, 56].map((hours) => ({ timestamp: gapStart + hours * HOUR, rate: 0 }));
+    const hourlyWithGap = Array.from({ length: 57 }, (_, index) => ({ timestamp: gapStart + index * HOUR, rate: 0.0001 }));
+    expect(positiveFundingHours(hourlyWithGap, longWithGap).positiveHours).toBe(24);
+
+    const changedStart = now - 28 * HOUR;
+    const changed = [
+      { timestamp: changedStart, rate: 0.0001 }, { timestamp: changedStart + 8 * HOUR, rate: 0.0001 },
+      { timestamp: changedStart + 16 * HOUR, rate: 0.0001 }, { timestamp: changedStart + 20 * HOUR, rate: 0.0001 },
+      { timestamp: changedStart + 24 * HOUR, rate: 0.0001 }, { timestamp: changedStart + 28 * HOUR, rate: 0.0001 },
+    ];
+    expect(inferCurrentSettlementIntervalHours(changed)).toBe(4);
+    expect(positiveFundingHours(changed, hourly.map((point) => ({ ...point, rate: 0 })))).toEqual({ positiveHours: 25, positiveHoursCapped: true });
   });
 });

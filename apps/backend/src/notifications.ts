@@ -22,7 +22,8 @@ const DEFAULT_SETTINGS: NotificationSettings = {
   legGuard: true,
   fillsStrategy: true,
   fundingFlip: true,
-  scannerHit: true,
+  scannerHit: false,
+  scannerTarget: false,
   exitRule: true,
   dedupeMinutes: 30,
   fundingFlipCount: 3,
@@ -30,7 +31,7 @@ const DEFAULT_SETTINGS: NotificationSettings = {
 
 interface NotificationRow {
   enabled: number; chat_id: string | null; leg_guard: number; fills_strategy: number;
-  funding_flip: number; scanner_hit: number; exit_rule: number; dedupe_minutes: number;
+  funding_flip: number; scanner_hit: number; scanner_target: number; exit_rule: number; dedupe_minutes: number;
   funding_flip_count: number;
 }
 
@@ -44,6 +45,7 @@ interface QueueItem {
   dedupeKey?: string;
   attempts: number;
   onDelivered?: () => void;
+  onFailed?: () => void;
   resolve?: (result: NotificationSendResult) => void;
 }
 
@@ -54,6 +56,7 @@ interface SendAttemptResult extends NotificationSendResult {
 
 interface NotificationDeliveryHooks {
   onDelivered?: () => void;
+  onFailed?: () => void;
 }
 
 const MAX_SEND_ATTEMPTS = 3;
@@ -115,6 +118,7 @@ function rowToSettings(row: NotificationRow | undefined): NotificationSettings {
     fillsStrategy: bool(row.fills_strategy),
     fundingFlip: bool(row.funding_flip),
     scannerHit: bool(row.scanner_hit),
+    scannerTarget: bool(row.scanner_target),
     exitRule: bool(row.exit_rule),
     dedupeMinutes: row.dedupe_minutes,
     fundingFlipCount: row.funding_flip_count,
@@ -127,6 +131,7 @@ function notificationFlag(settings: NotificationSettings, type: NotificationType
     fills_strategy: settings.fillsStrategy,
     funding_flip: settings.fundingFlip,
     scanner_hit: settings.scannerHit,
+    scanner_target: settings.scannerTarget,
     exit_rule: settings.exitRule,
   })[type];
 }
@@ -195,7 +200,7 @@ export class NotificationService {
 
   settings(): NotificationSettings {
     const row = this.database.prepare(`
-      SELECT enabled, chat_id, leg_guard, fills_strategy, funding_flip, scanner_hit, exit_rule,
+      SELECT enabled, chat_id, leg_guard, fills_strategy, funding_flip, scanner_hit, scanner_target, exit_rule,
         dedupe_minutes, funding_flip_count
       FROM notification_settings WHERE singleton = 1
     `).get() as NotificationRow | undefined;
@@ -217,11 +222,11 @@ export class NotificationService {
     await this.validateBotChatId(settings.chatId);
     this.database.prepare(`
       UPDATE notification_settings SET enabled = ?, chat_id = ?, leg_guard = ?, fills_strategy = ?,
-        funding_flip = ?, scanner_hit = ?, exit_rule = ?, dedupe_minutes = ?, funding_flip_count = ?,
+        funding_flip = ?, scanner_hit = ?, scanner_target = ?, exit_rule = ?, dedupe_minutes = ?, funding_flip_count = ?,
         updated_at = ? WHERE singleton = 1
     `).run(
       settings.enabled ? 1 : 0, settings.chatId, settings.legGuard ? 1 : 0,
-      settings.fillsStrategy ? 1 : 0, settings.fundingFlip ? 1 : 0, settings.scannerHit ? 1 : 0,
+      settings.fillsStrategy ? 1 : 0, settings.fundingFlip ? 1 : 0, settings.scannerHit ? 1 : 0, settings.scannerTarget ? 1 : 0,
       settings.exitRule ? 1 : 0, settings.dedupeMinutes, settings.fundingFlipCount,
       new Date(this.now()).toISOString(),
     );
@@ -263,24 +268,27 @@ export class NotificationService {
   }
 
   /** Fire-and-forget notification entry point. It cannot throw into trading callers. */
-  notify(type: NotificationType, dedupeKey: string, text: string, dedupeMinutes?: number, hooks?: NotificationDeliveryHooks): void {
+  notify(type: NotificationType, dedupeKey: string, text: string, dedupeMinutes?: number, hooks?: NotificationDeliveryHooks): boolean {
     try {
       const parsedType = NotificationTypeSchema.parse(type);
       const settings = this.settings();
-      if (!settings.enabled || !notificationFlag(settings, parsedType) || !settings.chatId) return;
+      if (!settings.enabled || !notificationFlag(settings, parsedType) || !settings.chatId) return false;
       const key = `${parsedType}:${dedupeKey}`;
       const previous = this.dedupe.get(key) ?? Number.NEGATIVE_INFINITY;
       const windowMinutes = dedupeMinutes ?? settings.dedupeMinutes;
-      if (this.now() - previous < windowMinutes * 60_000) return;
-      if (this.pendingDedupe.has(key)) return;
+      if (this.now() - previous < windowMinutes * 60_000) return false;
+      if (this.pendingDedupe.has(key)) return false;
       this.pendingDedupe.add(key);
       const accepted = this.enqueue({
         type: parsedType, text, attempts: 0, dedupeKey: key,
         onDelivered: hooks?.onDelivered,
+        onFailed: hooks?.onFailed,
       });
       if (!accepted) this.pendingDedupe.delete(key);
+      return accepted;
     } catch {
       // Notifications are deliberately isolated from order, leg-guard, and strategy code.
+      return false;
     }
   }
 
@@ -379,6 +387,9 @@ export class NotificationService {
     this.pumpTimer = null;
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
+    for (const item of this.queue) {
+      try { item.onFailed?.(); } catch { /* delivery hooks are isolated */ }
+    }
     this.queue.length = 0;
     this.pendingDedupe.clear();
   }
@@ -433,9 +444,11 @@ export class NotificationService {
         return;
       }
       if (item.dedupeKey) this.pendingDedupe.delete(item.dedupeKey);
+      try { item.onFailed?.(); } catch { /* delivery hooks are isolated */ }
       item.resolve?.({ ok: false, error: result.error ?? 'notification_send_failed' });
     }).catch(() => {
       if (item.dedupeKey) this.pendingDedupe.delete(item.dedupeKey);
+      try { item.onFailed?.(); } catch { /* delivery hooks are isolated */ }
       item.resolve?.({ ok: false, error: 'notification_send_failed' });
     }).finally(() => {
       this.pumping = false;
@@ -446,6 +459,7 @@ export class NotificationService {
   private scheduleRetry(item: QueueItem, delayMs: number): void {
     if (this.stopped) {
       if (item.dedupeKey) this.pendingDedupe.delete(item.dedupeKey);
+      try { item.onFailed?.(); } catch { /* delivery hooks are isolated */ }
       item.resolve?.({ ok: false, error: 'notification_send_failed' });
       return;
     }
@@ -453,12 +467,14 @@ export class NotificationService {
       this.retryTimers.delete(timer);
       if (this.stopped) {
         if (item.dedupeKey) this.pendingDedupe.delete(item.dedupeKey);
+        try { item.onFailed?.(); } catch { /* delivery hooks are isolated */ }
         item.resolve?.({ ok: false, error: 'notification_send_failed' });
         return;
       }
       if (item.dedupeKey && !this.pendingDedupe.has(item.dedupeKey)) return;
       if (!this.enqueue(item)) {
         if (item.dedupeKey) this.pendingDedupe.delete(item.dedupeKey);
+        try { item.onFailed?.(); } catch { /* delivery hooks are isolated */ }
         item.resolve?.({ ok: false, error: 'notification_rate_limit_exceeded' });
       }
     }, Math.max(0, delayMs));

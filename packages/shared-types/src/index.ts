@@ -113,7 +113,13 @@ export const ScannerSettingsSchema = z.strictObject({
   minPositiveRatio7d: z.number().finite().min(0).max(1),
   maxPriceRange7d: z.number().finite().min(0).max(100),
   continuationFactor: z.number().finite().min(0).max(1),
+  /** Fixed round-trip cost, used only when a live bid/ask is missing for either leg. */
   roundTripCost: z.number().finite().min(0).max(1),
+  /** Fees for opening and closing both legs; the live bid/ask spread is added on top. */
+  feeRoundTrip: z.number().finite().min(0).max(1),
+  /** One-leg notional used to show the estimated net income in USD. Display only. */
+  positionSizeUsd: z.number().finite().min(1).max(1_000_000_000),
+  onePairPerAsset: z.boolean(),
   minEstimatedNet: z.number().finite().min(-1).max(10),
   refreshHours: z.number().int().min(1).max(168),
   showExcluded: z.boolean(),
@@ -129,6 +135,25 @@ export const ScannerCheckSchema = z.object({
 });
 export type ScannerCheck = z.infer<typeof ScannerCheckSchema>;
 
+export const ScannerReasonCodeSchema = z.enum([
+  'excluded', 'entry_gate', 'cooling', 'failed_checks', 'cost_too_high', 'estimate_too_low', 'spread_below_mean', 'new_listing',
+]);
+export type ScannerReasonCode = z.infer<typeof ScannerReasonCodeSchema>;
+
+/** The single main reason a pair is not 可开. The frontend turns it into one short sentence. */
+export const ScannerReasonSchema = z.object({
+  code: ScannerReasonCodeSchema,
+  /**
+   * excluded: null (see excludedReason); new_listing: whole days of history; entry_gate: realized 24h;
+   * cooling: current 8h income / 7-day average; cost_too_high: round-trip cost; estimate_too_low:
+   * estimated 7d net; spread_below_mean: target spread; failed_checks: null.
+   */
+  value: z.number().nullable(),
+  /** failed_checks only: 1-based numbers of the failed checks. */
+  failedChecks: z.array(z.number().int().min(1).max(5)),
+});
+export type ScannerReason = z.infer<typeof ScannerReasonSchema>;
+
 export const ScannerResultSchema = z.object({
   pairKey: z.string(), asset: z.string(), shortVenue: z.string(), longVenue: z.string(),
   shortSymbol: z.string(), longSymbol: z.string(), makerVenue: z.string(),
@@ -138,6 +163,21 @@ export const ScannerResultSchema = z.object({
   checks: ScannerCheckSchema, score: z.number().int().min(0).max(5), cooling: z.boolean(),
   estimatedNet7d: z.number(), verdict: ScannerVerdictSchema, excludedReason: z.string().nullable(),
   sortedValue: z.number(),
+  // Scanner v2 fields. Defaults keep results persisted by an older version readable.
+  /** True when currentSpread comes from live quotes (short best bid / long best ask - 1). */
+  priceIsLive: z.boolean().default(false),
+  roundTripCost: z.number().nullable().default(null),
+  costIsLive: z.boolean().default(false),
+  /** Current funding rate of each leg, normalized to 8 hours. */
+  shortFundingRate8h: z.number().nullable().default(null),
+  longFundingRate8h: z.number().nullable().default(null),
+  shortFundingIntervalHours: z.number().positive().nullable().default(null),
+  longFundingIntervalHours: z.number().positive().nullable().default(null),
+  /** How long short-minus-long funding has been continuously positive up to the last common settlement. */
+  positiveHours: z.number().nonnegative().nullable().default(null),
+  /** True when the streak reaches the start of the stored history, so the real one may be longer. */
+  positiveHoursCapped: z.boolean().default(false),
+  reason: ScannerReasonSchema.nullable().default(null),
 });
 export type ScannerResult = z.infer<typeof ScannerResultSchema>;
 
@@ -640,7 +680,7 @@ export const LegGuardGroupMutationResponseSchema = z.object({ group: HedgeGroupS
 export const LegGuardUnbindResponseSchema = z.object({ ok: z.literal(true), csrfToken: z.string().min(20) });
 export const LegGuardSettingsMutationResponseSchema = z.object({ settings: LegGuardSettingsSchema, csrfToken: z.string().min(20) });
 
-export const NotificationTypeSchema = z.enum(['leg_guard', 'fills_strategy', 'funding_flip', 'scanner_hit', 'exit_rule']);
+export const NotificationTypeSchema = z.enum(['leg_guard', 'fills_strategy', 'funding_flip', 'scanner_hit', 'scanner_target', 'exit_rule']);
 export type NotificationType = z.infer<typeof NotificationTypeSchema>;
 export const NotificationSettingsSchema = z.object({
   enabled: z.boolean(),
@@ -652,6 +692,7 @@ export const NotificationSettingsSchema = z.object({
   fillsStrategy: z.boolean(),
   fundingFlip: z.boolean(),
   scannerHit: z.boolean(),
+  scannerTarget: z.boolean(),
   exitRule: z.boolean(),
   dedupeMinutes: z.number().int().min(0),
   fundingFlipCount: z.number().int().min(1).max(1000),
