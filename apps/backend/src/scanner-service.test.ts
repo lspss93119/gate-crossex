@@ -58,7 +58,7 @@ function multiVenueAlertHarness(database: Database.Database, state: { enabled: b
   return { service, notifications };
 }
 
-function targetAlertHarness(database: Database.Database, state: { live: boolean }) {
+function targetAlertHarness(database: Database.Database, state: { live: boolean; deliver?: boolean }) {
   const symbols = ['BINANCE_FUTURE_BTC_USDT', 'OKX_FUTURE_BTC_USDT'];
   const notifications: string[] = [];
   const service = new ScannerService(database, {
@@ -77,7 +77,7 @@ function targetAlertHarness(database: Database.Database, state: { live: boolean 
     notify: (type, _pairKey, _text, _dedupe, hooks) => {
       if (type === 'scanner_hit') return false;
       notifications.push(type);
-      hooks?.onDelivered?.();
+      if (state.deliver === false) hooks?.onFailed?.(); else hooks?.onDelivered?.();
       return true;
     },
     buildNotification: () => 'new open',
@@ -246,6 +246,22 @@ describe('ScannerService', () => {
     state.live = true;
     await harnessValue.service.run();
     expect(harnessValue.notifications).toEqual(['scanner_target']);
+    database.close();
+  });
+
+  it('retries a failed C2 message on the next scan, then stops once delivered', async () => {
+    const database = openDatabase(':memory:', resolve(process.cwd(), '../../migrations'));
+    const state = { live: false, deliver: false };
+    const { service, notifications } = targetAlertHarness(database, state);
+    await service.run();
+    state.live = true;
+    await service.run();
+    expect(notifications).toHaveLength(1);
+    state.deliver = true;
+    await service.run();
+    expect(notifications).toHaveLength(2);
+    await service.run();
+    expect(notifications).toHaveLength(2);
     database.close();
   });
 });

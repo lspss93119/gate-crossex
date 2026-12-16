@@ -157,6 +157,8 @@ export class ScannerService {
   private readonly announcedPairs = new Set<string>();
   /** Assets whose new-open message is queued but not delivered yet. */
   private readonly pendingAssets = new Set<string>();
+  /** Pairs whose target message failed; retried while the spread stays at or above its target. */
+  private readonly failedTargets = new Set<string>();
 
   constructor(private readonly database: Database.Database, private readonly dependencies: ScannerDependencies) {
     this.now = dependencies.now ?? Date.now;
@@ -434,12 +436,14 @@ export class ScannerService {
         else this.pendingAssets.delete(asset);
       }
       for (const result of current) {
-        const previousResult = previousByPair.get(result.pairKey);
-        if (previousResult?.verdict !== '等价差' || !result.priceIsLive || result.currentSpread < result.meanSpread7d) continue;
+        const retrying = this.failedTargets.delete(result.pairKey);
+        if (!retrying && previousByPair.get(result.pairKey)?.verdict !== '等价差') continue;
+        if (!result.priceIsLive || result.currentSpread < result.meanSpread7d) continue;
         if (acceptedAssets.has(result.asset) || this.alertSentRecently('scanner_target', result.pairKey, now)) continue;
         const text = this.dependencies.buildTargetNotification?.(result) ?? this.dependencies.buildNotification(result);
         this.dependencies.notify('scanner_target', result.pairKey, text, ALERT_DEDUPE_MINUTES, {
           onDelivered: () => this.markAlertDelivered('scanner_target', result.pairKey),
+          onFailed: () => { this.failedTargets.add(result.pairKey); },
         });
       }
     } catch (error) {
