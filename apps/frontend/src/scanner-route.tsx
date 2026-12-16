@@ -216,7 +216,7 @@ function SettingsDialog({ settings, onClose, onSave }: { settings: ScannerSettin
     setSaving(true); setError(null);
     try { await onSave(draft); } catch (cause) { setError(cause instanceof ApiError ? apiErrorMessage(cause) : 'scanner_settings_save_failed'); } finally { setSaving(false); }
   };
-  const percentField = (key: keyof ScannerSettings, label: string, description: string, step = '0.01') => <SettingField label={t(label)} description={t(description)} value={Number(draft[key]) * 100} unit="%" step={step} min="0" onChange={(value) => setPercent(key, value)} />;
+  const percentField = (key: keyof ScannerSettings, label: string, description: string, step = '0.01') => <SettingField label={t(label)} description={t(description)} value={Number((Number(draft[key]) * 100).toFixed(6))} unit="%" step={step} min="0" onChange={(value) => setPercent(key, value)} />;
   return <Modal labelledBy="scanner-settings-title" wide onClose={onClose} className="scanner-settings-modal">
     <header className="telegram-dialog-header"><div><p className="eyebrow">{t('Opportunity scanner')}</p><h2 id="scanner-settings-title">{t('Scanner settings')}</h2></div><button type="button" className="telegram-dialog-close" onClick={onClose} aria-label={t('Close')}>×</button></header>
     <div className="scanner-settings-body">
@@ -258,7 +258,7 @@ function ScannerDetails({ row, fixedRoundTripCost, t }: { row: ScannerResult; fi
     <div><strong>{t('scanner_detail_long')}</strong><span>{venueName(row.longVenue)} · {t('long')} · {t('scanner_funding_rate')} {percent(row.longFundingRate8h, 3)}/8h · {intervalLabel(row.longFundingIntervalHours)} · OI {usd(row.longOpenInterestUsd)}</span></div>
     <div><strong>{t('scanner_detail_income')}</strong><span><b className={valueClass(row.realized24h)}>{t('24H')} {percent(row.realized24h, 3)}</b> / <b className={valueClass(row.realized7d)}>{t('7D')} {percent(row.realized7d, 3)}</b></span></div>
     <div><strong>{t('Spread')}</strong><span><b className={valueClass(row.currentSpread)}>{percent(row.currentSpread, 3)}</b> / {percent(row.meanSpread7d, 3)} {!row.priceIsLive && <small className="scanner-non-live-tag">{t('scanner_price_not_live')}</small>}</span></div>
-    <div><strong>{t('scanner_detail_cost')}</strong><span>{percent(row.roundTripCost ?? fixedRoundTripCost, 3)} · {row.costIsLive ? t('scanner_cost_live') : t('scanner_cost_fixed')}</span></div>
+    <div><strong>{t('scanner_detail_cost')}</strong><span>{plainPercent(row.roundTripCost ?? fixedRoundTripCost)} · {row.costIsLive ? t('scanner_cost_live') : t('scanner_cost_fixed')}</span></div>
     {row.targetSpread !== null && <div><strong>{t('scanner_detail_target_spread')}</strong><span>{percent(row.targetSpread, 3)}</span></div>}
     {row.cooling && <div><strong>{t('Cooling')}</strong><span>{t('scanner_detail_cooling')}</span></div>}
     {row.excludedReason && <div className="scanner-detail-wide"><strong>{t('scanner_detail_excluded')}</strong><span>{t(row.excludedReason)}</span></div>}
