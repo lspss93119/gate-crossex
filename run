@@ -73,7 +73,7 @@ offer_update() {
   [ -n "$current_version" ] && [ -n "$latest_tag" ] || return 0
 
   echo "Gate CrossEx $latest_tag is available (installed: v$current_version)."
-  echo "Gate CrossEx $latest_tag 有新版本可用（当前版本：v$current_version）。"
+  echo "Gate CrossEx $latest_tag 有新版本可用（当前版本：v${current_version}）。"
   printf "Update now? / 是否立即更新？ [y/N] "
   read -r answer || answer=""
   case "$answer" in

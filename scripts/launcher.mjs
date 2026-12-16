@@ -273,6 +273,8 @@ async function start(mode) {
 
   const environment = {
     ...process.env,
+    // Node's 250 ms default per connection attempt is shorter than the round trip to Telegram here.
+    NODE_OPTIONS: `--network-family-autoselection-attempt-timeout=2000 ${process.env.NODE_OPTIONS ?? ''}`.trim(),
     npm_package_version: readJson(join(root, 'package.json'))?.version ?? process.env.npm_package_version,
     GCT_DATA_DIR: dataDir,
     GCT_MIGRATIONS_DIR: join(root, 'migrations'),
