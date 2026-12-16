@@ -25,6 +25,8 @@ Private requests use Gate APIv4 `KEY`, `Timestamp`, and HMAC-SHA512 `SIGN` authe
 
 The market hub validates and relays public `ticker`, `funding_rate`, `open_interest`, `order_book_update`, `trade`, and kline channels. Detailed subscriptions are opened only for watched markets and are bounded, batched, and removed when no client needs them.
 
+The read-only scanner may open a separate short-lived public `ticker` connection to the same CrossEx public WebSocket host when a fresh quote is not already available from the terminal market hub. This connection uses no credentials, does not register symbols in the shared hub, is bounded to four connections of at most 100 symbols each, and closes after the scan or its timeout.
+
 After authenticated login, the private stream subscribes account-wide to `order`, `usertrades`, `position`, `margin_position`, and `asset`. REST snapshots bootstrap and periodically reconcile the in-memory projection so disconnects or missed pushes do not silently become authoritative.
 
 The application routes writes through the reviewed REST adapter rather than CrossEx WebSocket API write channels.

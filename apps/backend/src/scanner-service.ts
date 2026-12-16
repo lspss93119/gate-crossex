@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Candle, CrossExInstrument, FundingHistorySeriesEntry, ScannerDiagnostics, ScannerOpenInterestCoverage, ScannerProgress, ScannerRefreshProgress, ScannerResponse, ScannerResult, ScannerSettings, ScannerVenueFreshness } from '@gate-crossex/shared-types';
 import { ScannerDiagnosticsSchema, ScannerOpenInterestCoverageSchema, ScannerProgressSchema, ScannerResultSchema, ScannerSettingsSchema } from '@gate-crossex/shared-types';
-import { calculateScannerMetrics, type ScannerCandle, type ScannerFundingPoint, type ScannerMetricSettings } from './scanner-metrics.js';
+import { calculateScannerMetrics, inferCurrentSettlementIntervalHours, type ScannerCandle, type ScannerFundingPoint, type ScannerMetricSettings, type ScannerQuote } from './scanner-metrics.js';
 import { buildScannerUniverse, countMissingOpenInterestPairs } from './scanner-universe.js';
 import { readScannerDataFailure } from './repositories.js';
 const DEFAULT_SETTINGS: ScannerSettings = {
@@ -18,6 +18,9 @@ const DEFAULT_SETTINGS: ScannerSettings = {
   maxPriceRange7d: 1,
   continuationFactor: 0.62,
   roundTripCost: 0.002,
+  feeRoundTrip: 0.0014,
+  positionSizeUsd: 10_000,
+  onePairPerAsset: true,
   minEstimatedNet: 0.002,
   refreshHours: 4,
   showExcluded: false,
@@ -38,10 +41,20 @@ export interface ScannerDependencies {
   candleStore: ScannerCandleStore;
   dataFreshness?: (catalog: ScannerCatalog, symbols: readonly string[], now: number) => readonly ScannerVenueFreshness[];
   refreshProgress?: () => ScannerRefreshProgress;
-  notify(type: 'scanner_hit', pairKey: string, text: string): void;
+  notify(type: 'scanner_hit' | 'scanner_target', pairKey: string, text: string, dedupeMinutes?: number, hooks?: { onDelivered?: () => void; onFailed?: () => void }): boolean;
   buildNotification(result: ScannerResult): string;
+  buildTargetNotification?: (result: ScannerResult) => string;
+  loadQuotes?: (symbols: readonly string[], signal?: AbortSignal) => Promise<ReadonlyMap<string, ScannerQuote>>;
+  loadFundingStats?: (symbols?: readonly string[]) => Promise<ReadonlyMap<string, ScannerFundingStat>>;
   now?: () => number;
   warn?: (details: Record<string, unknown>, message: string) => void;
+}
+
+export interface ScannerFundingStat {
+  venue?: string;
+  fundingRate: string | number | null;
+  fundingIntervalHours: number;
+  fundingRate8h: string | number | null;
 }
 
 interface PersistedRun {
@@ -56,6 +69,7 @@ interface PersistedRun {
 }
 
 const STARTUP_SCAN_DELAY_MS = 60_000;
+const ALERT_DEDUPE_MINUTES = 24 * 60;
 
 function safeNumber(value: number): number { return Number.isFinite(value) ? value : 0; }
 /** Funding history stores native realized fractions. Gate/Binance/OKX/Bybit normally settle 8h;
@@ -70,6 +84,29 @@ function toFunding(entry: FundingHistorySeriesEntry | undefined, symbol: string)
   const intervalHours = nativeIntervalHours(symbol);
   const points = entry.points.map((point) => ({ timestamp: point.timestamp, rate: Number(point.rate), intervalHours })).filter((point) => Number.isFinite(point.rate));
   return { points, coverageFrom: entry.points[0]?.timestamp, coverageTo: entry.points.at(-1)?.timestamp, ...(entry.unavailableReason ? { unavailableReason: entry.unavailableReason } : {}) };
+}
+
+function asFinite(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function currentFundingRate8h(
+  symbol: string,
+  history: ScannerFundingPoint[],
+  stat: ScannerFundingStat | undefined,
+  intervalHours: number,
+): number | null {
+  if (stat) {
+    const native = asFinite(stat.fundingRate);
+    const normalised = asFinite(stat.fundingRate8h);
+    const venue = symbol.split('_', 1)[0];
+    if (normalised !== null && (venue === 'DERIBIT' || stat.fundingIntervalHours === intervalHours)) return normalised;
+    if (native !== null && intervalHours > 0) return native * 8 / intervalHours;
+  }
+  const last = history.at(-1)?.rate;
+  return last !== undefined && intervalHours > 0 ? last * 8 / intervalHours : null;
 }
 function toCandles(candles: readonly Candle[]): ScannerCandle[] {
   return candles.flatMap((candle) => {
@@ -114,7 +151,12 @@ export class ScannerService {
   private started = false;
   private scheduleGeneration = 0;
   private running: Promise<ScannerResponse> | null = null;
-  private readonly notifiedHits = new Set<string>();
+  private stopping = false;
+  private runAbortController: AbortController | null = null;
+  /** 可开 pairs whose message was delivered, or suppressed because the asset was alerted within 24 h. */
+  private readonly announcedPairs = new Set<string>();
+  /** Assets whose new-open message is queued but not delivered yet. */
+  private readonly pendingAssets = new Set<string>();
 
   constructor(private readonly database: Database.Database, private readonly dependencies: ScannerDependencies) {
     this.now = dependencies.now ?? Date.now;
@@ -135,12 +177,14 @@ export class ScannerService {
     this.settingsValue = ScannerSettingsSchema.parse(settings);
     this.database.prepare('UPDATE scanner_settings SET settings_json = ?, updated_at = ? WHERE singleton = 1')
       .run(JSON.stringify(this.settingsValue), new Date(this.now()).toISOString());
+    // Without a timer a scheduled scan is running; it picks up the new interval when it finishes.
     if (this.timer) this.restartTimer();
     return this.settings();
   }
 
   start(): void {
     if (this.started) return;
+    this.stopping = false;
     this.started = true;
     const generation = ++this.scheduleGeneration;
     const intervalMs = this.settingsValue.refreshHours * 60 * 60_000;
@@ -150,6 +194,12 @@ export class ScannerService {
   }
 
   stop(): void {
+    this.stopping = true;
+    this.runAbortController?.abort();
+    this.clearSchedule();
+  }
+
+  private clearSchedule(): void {
     this.started = false;
     this.scheduleGeneration += 1;
     if (this.timer) clearTimeout(this.timer);
@@ -157,7 +207,8 @@ export class ScannerService {
     this.nextRunAt = null;
   }
 
-  private restartTimer(): void { this.stop(); this.start(); }
+  /** Reschedule only: a scan already in progress keeps running with the settings it started with. */
+  private restartTimer(): void { this.clearSchedule(); this.start(); }
 
   private scheduleNext(delayMs: number, generation: number, source: 'startup' | 'timer'): void {
     if (!this.started || generation !== this.scheduleGeneration) return;
@@ -185,7 +236,12 @@ export class ScannerService {
   }
 
   private async execute(runId: string): Promise<ScannerResponse> {
+    const settings = { ...this.settingsValue };
+    const runNow = this.now();
+    const abortController = new AbortController();
+    this.runAbortController = abortController;
     try {
+      if (this.stopping) return this.response('');
       this.progressValue = progress('running', 0, 0, 'scanner_phase_catalog', runId);
       const catalog = this.dependencies.loadCatalog();
       if (!catalog) throw new Error('market_catalog_unavailable');
@@ -193,14 +249,14 @@ export class ScannerService {
       const openInterest = this.dependencies.loadOpenInterest(catalog);
       const oi = 'coverage' in openInterest ? openInterest.values : openInterest;
       this.oiCoverage = 'coverage' in openInterest ? [...openInterest.coverage] : [];
-      const universeInput = { items: catalog.items, openInterestUsd: oi, minOpenInterestUsd: this.settingsValue.minOpenInterestUsd };
+      const universeInput = { items: catalog.items, openInterestUsd: oi, minOpenInterestUsd: settings.minOpenInterestUsd };
       const pairs = buildScannerUniverse(universeInput);
       const diagnosticsOpenInterest = new Map(oi);
-      for (const [symbol, value] of diagnosticsOpenInterest) if (!Number.isFinite(value) || value < this.settingsValue.minOpenInterestUsd) diagnosticsOpenInterest.delete(symbol);
+      for (const [symbol, value] of diagnosticsOpenInterest) if (!Number.isFinite(value) || value < settings.minOpenInterestUsd) diagnosticsOpenInterest.delete(symbol);
       const diagnostics = emptyDiagnostics(countMissingOpenInterestPairs({ ...universeInput, openInterestUsd: diagnosticsOpenInterest }), pairs.length);
       const symbols = [...new Set(pairs.flatMap((pair) => [pair.shortSymbol, pair.longSymbol]))];
       this.progressValue = progress('running', 0, symbols.length * 2 + pairs.length, 'scanner_phase_funding_history', runId);
-      const funding = this.dependencies.loadFundingHistory(symbols, this.settingsValue.requiredDataDays);
+      const funding = this.dependencies.loadFundingHistory(symbols, settings.requiredDataDays);
       const candles = new Map<string, ScannerCandle[]>();
       for (let index = 0; index < symbols.length; index += 1) {
         const symbol = symbols[index]!;
@@ -209,18 +265,32 @@ export class ScannerService {
         this.progressValue = progress('running', symbols.length + index + 1, symbols.length * 2 + pairs.length, 'scanner_phase_candles', runId);
       }
 
-      const nextResults: ScannerResult[] = [];
-      const activeHits = new Set<string>();
-      for (let index = 0; index < pairs.length; index += 1) {
-        const pair = pairs[index]!;
+      const preparedFunding = new Map(symbols.map((symbol) => {
+        const series = toFunding(funding.get(symbol), symbol);
+        return [symbol, { series, historyInterval: inferCurrentSettlementIntervalHours(series.points) }];
+      }));
+      const buildResult = (
+        pair: ReturnType<typeof buildScannerUniverse>[number],
+        quotes: ReadonlyMap<string, ScannerQuote>,
+        fundingStats: ReadonlyMap<string, ScannerFundingStat>,
+        calculatePositiveHours: boolean,
+      ): ScannerResult => {
+        const { series: shortFunding, historyInterval: shortHistoryInterval } = preparedFunding.get(pair.shortSymbol)!;
+        const { series: longFunding, historyInterval: longHistoryInterval } = preparedFunding.get(pair.longSymbol)!;
+        const shortStat = fundingStats.get(pair.shortSymbol);
+        const longStat = fundingStats.get(pair.longSymbol);
+        const shortInterval = shortHistoryInterval ?? asFinite(shortStat?.fundingIntervalHours) ?? nativeIntervalHours(pair.shortSymbol);
+        const longInterval = longHistoryInterval ?? asFinite(longStat?.fundingIntervalHours) ?? nativeIntervalHours(pair.longSymbol);
         const metrics = calculateScannerMetrics({
-          now: this.now(), shortFunding: toFunding(funding.get(pair.shortSymbol), pair.shortSymbol), longFunding: toFunding(funding.get(pair.longSymbol), pair.longSymbol),
+          now: runNow, shortFunding, longFunding,
           shortCandles: candles.get(pair.shortSymbol) ?? [], longCandles: candles.get(pair.longSymbol) ?? [],
+          shortQuote: quotes.get(pair.shortSymbol), longQuote: quotes.get(pair.longSymbol),
           shortPriceUnavailable: Boolean(readScannerDataFailure(this.database, pair.shortSymbol, 'candles')),
           longPriceUnavailable: Boolean(readScannerDataFailure(this.database, pair.longSymbol, 'candles')),
-          settings: this.settingsValue as ScannerMetricSettings,
+          includePositiveHours: calculatePositiveHours,
+          settings: settings as ScannerMetricSettings,
         });
-        const result: ScannerResult = ScannerResultSchema.parse({
+        return ScannerResultSchema.parse({
           pairKey: pair.pairKey, asset: pair.asset, shortVenue: pair.shortVenue, longVenue: pair.longVenue,
           shortSymbol: pair.shortSymbol, longSymbol: pair.longSymbol, makerVenue: pair.makerVenue,
           shortOpenInterestUsd: pair.shortOpenInterestUsd, longOpenInterestUsd: pair.longOpenInterestUsd,
@@ -230,53 +300,150 @@ export class ScannerService {
           currentNetPer8h: safeNumber(metrics.currentNetPer8h), averageNetPer8h: safeNumber(metrics.averageNetPer8h),
           checks: metrics.checks, score: metrics.score, cooling: metrics.cooling,
           estimatedNet7d: safeNumber(metrics.estimatedNet7d), verdict: metrics.verdict,
-          excludedReason: metrics.excludedReason, sortedValue: safeNumber(metrics.realized7d - this.settingsValue.roundTripCost),
+          excludedReason: metrics.excludedReason, sortedValue: safeNumber(metrics.realized7d - metrics.roundTripCost),
+          priceIsLive: metrics.priceIsLive, roundTripCost: safeNumber(metrics.roundTripCost), costIsLive: metrics.costIsLive,
+          shortFundingRate8h: currentFundingRate8h(pair.shortSymbol, shortFunding.points, shortStat, shortInterval),
+          longFundingRate8h: currentFundingRate8h(pair.longSymbol, longFunding.points, longStat, longInterval),
+          shortFundingIntervalHours: shortInterval, longFundingIntervalHours: longInterval,
+          positiveHours: metrics.positiveHours, positiveHoursCapped: metrics.positiveHoursCapped,
+          reason: metrics.reason,
         });
-        const dataExcluded = result.excludedReason === 'data_unavailable'
-          || result.excludedReason === 'insufficient_history'
-          || result.excludedReason === 'funding_gap'
-          || result.excludedReason === 'funding_unavailable'
-          || result.excludedReason === 'price_unavailable';
-        if (!dataExcluded) diagnostics.dataAvailablePairs += 1;
-        if (!dataExcluded && result.excludedReason !== 'price_volatility' && result.realized24h >= this.settingsValue.entry24h) diagnostics.scoredPairs += 1;
-        if (result.verdict === '可开') diagnostics.outcomes.open += 1;
-        else if (result.verdict === '等价差') diagnostics.outcomes.spread += 1;
-        else if (result.verdict === '观察') diagnostics.outcomes.watch += 1;
-        else diagnostics.outcomes.hidden += 1;
-        if (result.verdict !== '不列') diagnostics.listedPairs += 1;
-        if (result.excludedReason === 'insufficient_history') diagnostics.exclusions.insufficientHistory += 1;
-        else if (result.excludedReason === 'data_unavailable') diagnostics.exclusions.dataUnavailable += 1;
-        else if (result.excludedReason === 'funding_gap' || result.excludedReason === 'funding_unavailable') diagnostics.exclusions.dataGap += 1;
-        else if (result.excludedReason === 'price_volatility') diagnostics.exclusions.priceRange += 1;
-        else if (result.excludedReason === 'price_unavailable') diagnostics.exclusions.missingPrice += 1;
-        else if (result.verdict === '不列') diagnostics.exclusions.belowEntryGate += 1;
-        if (result.verdict === '可开') {
-          activeHits.add(result.pairKey);
-          if (!this.notifiedHits.has(result.pairKey)) {
-            this.notifiedHits.add(result.pairKey);
-            this.dependencies.notify('scanner_hit', result.pairKey, this.dependencies.buildNotification(result));
-          }
-        }
-        if (this.settingsValue.showExcluded || result.verdict !== '不列') nextResults.push(result);
+      };
+      const firstPass = new Map<string, ScannerResult>();
+      for (let index = 0; index < pairs.length; index += 1) {
+        const pair = pairs[index]!;
+        firstPass.set(pair.pairKey, buildResult(pair, new Map(), new Map(), false));
         this.progressValue = progress('running', symbols.length + symbols.length + index + 1, symbols.length * 2 + pairs.length, 'scanner_phase_metrics', runId);
       }
-      for (const key of [...this.notifiedHits]) if (!activeHits.has(key)) this.notifiedHits.delete(key);
-      this.results = nextResults.sort((left, right) => right.sortedValue - left.sortedValue);
+      if (this.stopping || abortController.signal.aborted) return this.response('');
+      let quotes: ReadonlyMap<string, ScannerQuote> = new Map();
+      let fundingStats: ReadonlyMap<string, ScannerFundingStat> = new Map();
+      const eligiblePairs = pairs.filter((pair) => {
+        const result = firstPass.get(pair.pairKey);
+        return result?.excludedReason === null && result.realized24h >= settings.entry24h;
+      });
+      const eligibleSymbols = [...new Set(eligiblePairs.flatMap((pair) => [pair.shortSymbol, pair.longSymbol]))];
+      const quotePromise = this.dependencies.loadQuotes && eligibleSymbols.length > 0
+        ? Promise.resolve().then(() => this.dependencies.loadQuotes!(eligibleSymbols, abortController.signal)).catch(() => new Map<string, ScannerQuote>())
+        : Promise.resolve(new Map<string, ScannerQuote>());
+      const statsPromise = this.dependencies.loadFundingStats && eligibleSymbols.length > 0
+        ? Promise.resolve().then(() => this.dependencies.loadFundingStats!(eligibleSymbols)).catch(() => new Map<string, ScannerFundingStat>())
+        : Promise.resolve(new Map<string, ScannerFundingStat>());
+      [quotes, fundingStats] = await Promise.all([quotePromise, statsPromise]);
+      if (this.stopping || abortController.signal.aborted) return this.response('');
+      const allResults = pairs.map((pair) => {
+        const first = firstPass.get(pair.pairKey)!;
+        const hasBothQuotes = Boolean(quotes.get(pair.shortSymbol) && quotes.get(pair.longSymbol));
+        const statsNeeded = first.excludedReason === null && first.realized24h >= settings.entry24h;
+        return hasBothQuotes || statsNeeded
+          ? buildResult(pair, quotes, fundingStats, statsNeeded)
+          : first;
+      }).sort((left, right) => right.sortedValue - left.sortedValue);
+      this.updateDiagnostics(diagnostics, allResults, settings);
+      const previousResults = this.results;
+      this.results = settings.showExcluded ? allResults : allResults.filter((result) => result.verdict !== '不列');
+      this.sendScannerAlerts(previousResults, allResults, runNow);
       this.diagnosticsValue = diagnostics;
       this.freshnessValue = this.dependencies.dataFreshness
-        ? [...this.dependencies.dataFreshness(catalog, symbols, this.now())]
+        ? [...this.dependencies.dataFreshness(catalog, symbols, runNow)]
         : [];
       if (this.dependencies.refreshProgress) this.refreshProgressValue = this.dependencies.refreshProgress();
-      this.lastRunAt = new Date(this.now()).toISOString();
+      this.lastRunAt = new Date(runNow).toISOString();
       this.progressValue = progress('completed', symbols.length * 2 + pairs.length, symbols.length * 2 + pairs.length, 'scanner_phase_completed', runId);
       this.persistRun();
       return this.response('');
     } catch (error) {
+      if (this.stopping || abortController.signal.aborted) return this.response('');
       const reason = error instanceof Error ? error.message : 'SCANNER_FAILED';
       this.warn({ reason }, 'scanner run failed');
       this.progressValue = progress('error', this.progressValue.completed, this.progressValue.total, 'scanner_phase_failed', runId, reason);
       this.persistRun();
       return this.response('');
+    } finally {
+      if (this.runAbortController === abortController) this.runAbortController = null;
+    }
+  }
+
+  private updateDiagnostics(diagnostics: ScannerDiagnostics, results: readonly ScannerResult[], settings: ScannerSettings): void {
+    for (const result of results) {
+      const dataExcluded = result.excludedReason === 'data_unavailable'
+        || result.excludedReason === 'insufficient_history'
+        || result.excludedReason === 'funding_gap'
+        || result.excludedReason === 'funding_unavailable'
+        || result.excludedReason === 'price_unavailable';
+      if (!dataExcluded) diagnostics.dataAvailablePairs += 1;
+      if (!dataExcluded && result.excludedReason !== 'price_volatility' && result.realized24h >= settings.entry24h) diagnostics.scoredPairs += 1;
+      if (result.verdict === '可开') diagnostics.outcomes.open += 1;
+      else if (result.verdict === '等价差') diagnostics.outcomes.spread += 1;
+      else if (result.verdict === '观察') diagnostics.outcomes.watch += 1;
+      else diagnostics.outcomes.hidden += 1;
+      if (result.verdict !== '不列') diagnostics.listedPairs += 1;
+      if (result.excludedReason === 'insufficient_history') diagnostics.exclusions.insufficientHistory += 1;
+      else if (result.excludedReason === 'data_unavailable') diagnostics.exclusions.dataUnavailable += 1;
+      else if (result.excludedReason === 'funding_gap' || result.excludedReason === 'funding_unavailable') diagnostics.exclusions.dataGap += 1;
+      else if (result.excludedReason === 'price_volatility') diagnostics.exclusions.priceRange += 1;
+      else if (result.excludedReason === 'price_unavailable') diagnostics.exclusions.missingPrice += 1;
+      else if (result.verdict === '不列') diagnostics.exclusions.belowEntryGate += 1;
+    }
+  }
+
+  private alertSentRecently(kind: string, alertKey: string, now: number): boolean {
+    const row = this.database.prepare('SELECT sent_at FROM scanner_alerts WHERE kind = ? AND alert_key = ?').get(kind, alertKey) as { sent_at?: string } | undefined;
+    const sentAt = row?.sent_at ? Date.parse(row.sent_at) : Number.NaN;
+    return Number.isFinite(sentAt) && now - sentAt < ALERT_DEDUPE_MINUTES * 60_000;
+  }
+
+  private markAlertDelivered(kind: string, alertKey: string): void {
+    if (this.stopping) return;
+    try {
+      this.database.prepare(`
+        INSERT INTO scanner_alerts (kind, alert_key, sent_at) VALUES (?, ?, ?)
+        ON CONFLICT(kind, alert_key) DO UPDATE SET sent_at = excluded.sent_at
+      `).run(kind, alertKey, new Date(this.now()).toISOString());
+    } catch {
+      // Shutdown may close the database while a fire-and-forget delivery is in flight.
+    }
+  }
+
+  private sendScannerAlerts(previous: readonly ScannerResult[], current: readonly ScannerResult[], now: number): void {
+    if (this.stopping) return;
+    try {
+      const previousByPair = new Map(previous.map((result) => [result.pairKey, result]));
+      const openResults = current.filter((result) => result.verdict === '可开');
+      const openKeys = new Set(openResults.map((result) => result.pairKey));
+      for (const pairKey of this.announcedPairs) if (!openKeys.has(pairKey)) this.announcedPairs.delete(pairKey);
+      // A pair stays "new" until its asset's message is delivered (or suppressed by the 24 h limit),
+      // so a disabled switch or a failed delivery is retried by the next scan.
+      const newByAsset = new Map<string, ScannerResult[]>();
+      for (const result of openResults) {
+        if (this.announcedPairs.has(result.pairKey)) continue;
+        newByAsset.set(result.asset, [...(newByAsset.get(result.asset) ?? []), result]);
+      }
+      const acceptedAssets = new Set<string>();
+      for (const [asset, rows] of newByAsset) {
+        const announce = () => { for (const row of rows) this.announcedPairs.add(row.pairKey); };
+        if (this.pendingAssets.has(asset)) { acceptedAssets.add(asset); continue; }
+        if (this.alertSentRecently('scanner_hit', asset, now)) { announce(); continue; }
+        const best = rows.reduce((winner, row) => row.estimatedNet7d > winner.estimatedNet7d ? row : winner);
+        this.pendingAssets.add(asset);
+        const accepted = this.dependencies.notify('scanner_hit', asset, this.dependencies.buildNotification(best), ALERT_DEDUPE_MINUTES, {
+          onDelivered: () => { this.pendingAssets.delete(asset); announce(); this.markAlertDelivered('scanner_hit', asset); },
+          onFailed: () => { this.pendingAssets.delete(asset); },
+        });
+        if (accepted) acceptedAssets.add(asset);
+        else this.pendingAssets.delete(asset);
+      }
+      for (const result of current) {
+        const previousResult = previousByPair.get(result.pairKey);
+        if (previousResult?.verdict !== '等价差' || !result.priceIsLive || result.currentSpread < result.meanSpread7d) continue;
+        if (acceptedAssets.has(result.asset) || this.alertSentRecently('scanner_target', result.pairKey, now)) continue;
+        const text = this.dependencies.buildTargetNotification?.(result) ?? this.dependencies.buildNotification(result);
+        this.dependencies.notify('scanner_target', result.pairKey, text, ALERT_DEDUPE_MINUTES, {
+          onDelivered: () => this.markAlertDelivered('scanner_target', result.pairKey),
+        });
+      }
+    } catch (error) {
+      this.warn({ reason: error instanceof Error ? error.message : 'SCANNER_NOTIFICATION_FAILED' }, 'scanner notification failed');
     }
   }
 
@@ -293,6 +460,8 @@ export class ScannerService {
       const parsedResults = JSON.parse(row.results_json);
       if (parsedProgress.success) this.progressValue = parsedProgress.data;
       if (Array.isArray(parsedResults)) this.results = parsedResults.flatMap((result) => { const parsed = ScannerResultSchema.safeParse(result); return parsed.success ? [parsed.data] : []; });
+      const announcedAssets = new Set((this.database.prepare("SELECT alert_key FROM scanner_alerts WHERE kind = 'scanner_hit'").all() as Array<{ alert_key: string }>).map((alert) => alert.alert_key));
+      for (const result of this.results) if (result.verdict === '可开' && announcedAssets.has(result.asset)) this.announcedPairs.add(result.pairKey);
       const parsedDiagnostics = ScannerDiagnosticsSchema.safeParse(JSON.parse(row.diagnostics_json || '{}'));
       if (parsedDiagnostics.success) this.diagnosticsValue = parsedDiagnostics.data;
       const coverage = JSON.parse(row.oi_coverage_json || '[]');
@@ -300,7 +469,6 @@ export class ScannerService {
         const parsed = ScannerOpenInterestCoverageSchema.safeParse(item);
         return parsed.success ? [parsed.data] : [];
       });
-      for (const result of this.results) if (result.verdict === '可开') this.notifiedHits.add(result.pairKey);
       this.lastRunAt = row.last_run_at; this.nextRunAt = row.next_run_at;
     } catch { /* corrupt scanner cache is ignored; a manual run can rebuild it */ }
   }

@@ -135,11 +135,46 @@ export function buildFundingFlipMessage(input: { asset: string; netPerHour: stri
   return `資金費率轉為支付：${assetDisplayName(input.asset)} 對沖組每小時淨資金費率 ${percentPerHour}，連續 ${input.count} 次結算為負。建議檢查兩邊費率並評估是否繼續持有。`;
 }
 
-export function buildScannerHitMessage(input: {
-  asset: string; shortVenue: string; longVenue: string; realized24h: number; realized7d: number; estimatedNet7d: number;
+function percentValue(value: number, decimals = 2): string { return `${(value * 100).toFixed(decimals)}%`; }
+
+function verdictDisplay(verdict: string): string {
+  return ({ '可開': '可開', '可开': '可開', '等價差': '等價差', '等价差': '等價差', '觀察': '觀察', '观察': '觀察', '不列': '不列' } as Record<string, string>)[verdict] ?? verdict;
+}
+
+function positiveDuration(hours: number | null, capped: boolean): string {
+  if (hours === null || !Number.isFinite(hours)) return '未知';
+  const wholeHours = Math.max(0, Math.floor(hours));
+  const days = Math.floor(wholeHours / 24);
+  const rest = wholeHours % 24;
+  if (capped && days > 0) return `${days} 天以上`;
+  return [days > 0 ? `${days} 天` : '', rest > 0 || days === 0 ? `${rest} 小時` : ''].filter(Boolean).join(' ') + (capped ? '以上' : '');
+}
+
+export function buildScannerTargetMessage(input: {
+  asset: string;
+  shortVenue: string;
+  longVenue: string;
+  currentSpread: number;
+  targetSpread: number;
+  verdict: string;
 }): string {
-  const percent = (value: number) => `${(value * 100).toFixed(2)}%`;
-  return `掃描器：${assetDisplayName(input.asset)} 可開 — ${input.shortVenue} 空 / ${input.longVenue} 多，24H 實收 ${percent(input.realized24h)}，7D ${percent(input.realized7d)}，預估 7 天淨收益 ${percent(input.estimatedNet7d)}。建議到策略頁確認後再開倉。`;
+  const verdict = verdictDisplay(input.verdict);
+  const hint = verdict === '可開' ? '' : '；目前狀態請先確認條件';
+  return `掃描器到價：${assetDisplayName(input.asset)} — ${venueDisplayName(input.shortVenue)} 空 / ${venueDisplayName(input.longVenue)} 多，現價差 ${percentValue(input.currentSpread, 3)}，價差目標 ≥ ${percentValue(input.targetSpread, 3)}，目前判定 ${verdict}${hint}。`;
+}
+
+export function buildScannerNewOpenMessage(input: {
+  asset: string;
+  shortVenue: string;
+  longVenue: string;
+  realized24h: number;
+  realized7d: number;
+  estimatedNet7d: number;
+  positiveHours: number | null;
+  positiveHoursCapped: boolean;
+}): string {
+  const duration = positiveDuration(input.positiveHours, input.positiveHoursCapped);
+  return `掃描器新機會：${assetDisplayName(input.asset)} 可開 — ${venueDisplayName(input.shortVenue)} 空 / ${venueDisplayName(input.longVenue)} 多，24H 實收 ${percentValue(input.realized24h)}，7D ${percentValue(input.realized7d)}，預估 7 天淨收益 ${percentValue(input.estimatedNet7d)}，費率差已連續為正 ${duration}。建議到策略頁確認後再開倉。`;
 }
 
 export const TELEGRAM_TEST_MESSAGE = 'Gate CrossEx Telegram 通知測試：連線正常。';

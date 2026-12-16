@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { HedgeGroup } from '@gate-crossex/shared-types';
 import {
-  buildFundingFlipMessage, buildLegGuardSingleMessage, translateLegGuardReason, TELEGRAM_TEST_MESSAGE,
+  buildFundingFlipMessage, buildLegGuardSingleMessage, buildScannerNewOpenMessage, buildScannerTargetMessage,
+  translateLegGuardReason, TELEGRAM_TEST_MESSAGE,
 } from './notification-messages.js';
 
 const group = {
@@ -28,4 +29,25 @@ describe('Telegram message text', () => {
     expect(buildFundingFlipMessage({ asset: 'eth', netPerHour: '-0.0000125', count: 3 })).toContain('-0.0013%');
     expect(TELEGRAM_TEST_MESSAGE).toContain('連線正常');
   });
+
+  it('formats scanner verdicts, target spreads, income, and capped duration in Traditional Chinese', () => {
+    const target = buildScannerTargetMessage({ asset: 'btc', shortVenue: 'BINANCE', longVenue: 'OKX', currentSpread: 0.0123456, targetSpread: 0.0234567, verdict: '等价差' });
+    expect(target).toContain('價差目標 ≥ 2.346%');
+    expect(target).toContain('目前判定 等價差；目前狀態請先確認條件');
+    const open = buildScannerNewOpenMessage({
+      asset: 'btc', shortVenue: 'BINANCE', longVenue: 'OKX', realized24h: 0.001, realized7d: 0.007,
+      estimatedNet7d: 0.003, positiveHours: 3 * 24 + 4, positiveHoursCapped: false,
+    });
+    expect(open).toContain('24H 實收 0.10%');
+    expect(open).toContain('7D 0.70%');
+    expect(open).toContain('3 天 4 小時');
+    expect(buildScannerNewOpenMessage({ ...openInput(), positiveHours: 32 * 24, positiveHoursCapped: true })).toContain('32 天以上');
+  });
 });
+
+function openInput() {
+  return {
+    asset: 'btc', shortVenue: 'BINANCE', longVenue: 'OKX', realized24h: 0, realized7d: 0,
+    estimatedNet7d: 0, positiveHours: null, positiveHoursCapped: false,
+  };
+}

@@ -132,4 +132,17 @@ describe('funding overview service', () => {
     expect(response.assets[0]?.venues[0]).toMatchObject({ fundingRate: null });
     expect(response.venueStatus.every((status) => status.status === 'error')).toBe(true);
   });
+
+  it('awaits a refresh for a warm but stale scanner cache', async () => {
+    let clock = 1_000_000;
+    let calls = 0;
+    const gateway = gatewayReturning((venue) => venue === 'GATE' ? [gateBtcStat] : [], () => { calls += 1; });
+    const service = new FundingOverviewService(gateway, { now: () => clock });
+    await service.ensureFresh();
+    const initialCalls = calls;
+    clock += 11 * 60_000;
+    const stats = await service.loadScannerStats(['GATE_FUTURE_BTC_USDT']);
+    expect(calls).toBe(initialCalls + FUNDING_STAT_VENUES.length);
+    expect(stats.get('GATE_FUTURE_BTC_USDT')).toEqual(gateBtcStat);
+  });
 });

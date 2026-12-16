@@ -80,6 +80,7 @@ import { ScannerDataRefresher } from './scanner-data-refresher.js';
 import { buildScannerUniverse, scannerCandidates } from './scanner-universe.js';
 import { canonicalMarketAsset } from './market-asset-aliases.js';
 import { CrossExMarketHub, CANDLE_INTERVALS, type MarketDefinition, type MarketHubMessage } from './market-hub.js';
+import { loadScannerQuotes } from './scanner-quotes.js';
 import { StrategyEngine, StrategyEngineError, type StrategyEngineOptions } from './strategy-engine.js';
 import { TradingSession } from './trading-session.js';
 import { TradingRuntime, TradingRuntimeError, unresolvedOrderDetails } from './trading-runtime.js';
@@ -95,7 +96,8 @@ import {
   buildManualFillMessage,
   buildStrategyMessage,
   isTransientLegGuardReason,
-  buildScannerHitMessage,
+  buildScannerNewOpenMessage,
+  buildScannerTargetMessage,
 } from './notification-messages.js';
 import { readDatabaseStatus } from './database.js';
 import { runDatabaseMaintenance } from './database-maintenance.js';
@@ -1151,8 +1153,20 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     candleStore: { readScannerCandles: (symbol) => candleStore.readScannerCandles(symbol) },
     dataFreshness: (catalog, symbols, now) => scannerDataRefresher?.freshness(catalog, symbols, now) ?? [],
     refreshProgress: () => scannerDataRefresher?.progress() ?? { status: 'idle', phase: 'scanner_refresh_idle', completed: 0, total: 0, changed: 0, lastRunAt: null, error: null },
-    notify: (type, pairKey, text) => notificationService?.notify(type, pairKey, text),
-    buildNotification: (result) => buildScannerHitMessage(result),
+    notify: (type, pairKey, text, dedupeMinutes, hooks) => notificationService
+      ? notificationService.notify(type, pairKey, text, dedupeMinutes, hooks)
+      : false,
+    buildNotification: (result) => buildScannerNewOpenMessage(result),
+    buildTargetNotification: (result) => buildScannerTargetMessage({
+      asset: result.asset, shortVenue: result.shortVenue, longVenue: result.longVenue,
+      currentSpread: result.currentSpread, targetSpread: result.meanSpread7d, verdict: result.verdict,
+    }),
+    ...(options.startMarketStream ? {
+      loadQuotes: (symbols: readonly string[], signal?: AbortSignal) => loadScannerQuotes(symbols, {
+        url: config.gatePublicWebSocketUrl, marketHub, signal,
+      }),
+      loadFundingStats: (symbols?: readonly string[]) => fundingOverviewService.loadScannerStats(symbols ?? []),
+    } : {}),
     warn: (details, message) => app.log.warn(details, message),
   });
   scannerDataRefresher = new ScannerDataRefresher(database, publicMarketGateway, {
@@ -1926,6 +1940,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       fillsStrategy: parsed.data.fillsStrategy,
       fundingFlip: parsed.data.fundingFlip,
       scannerHit: parsed.data.scannerHit,
+      scannerTarget: parsed.data.scannerTarget,
       exitRule: parsed.data.exitRule,
       dedupeMinutes: parsed.data.dedupeMinutes,
       fundingFlipCount: parsed.data.fundingFlipCount,

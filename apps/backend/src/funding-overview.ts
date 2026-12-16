@@ -80,6 +80,36 @@ export class FundingOverviewService {
       : this.freshMs;
   }
 
+  /** Return cached public funding stats keyed by executable CrossEx symbol for the scanner. */
+  async loadScannerStats(symbols: readonly string[]): Promise<ReadonlyMap<string, VenueFundingStat>> {
+    try {
+      const stale = this.lastRefreshCompletedAt === null || this.now() - this.lastRefreshCompletedAt > 10 * 60_000;
+      if (stale) {
+        let timeout: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          this.refresh(),
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, 15_000);
+            timeout.unref?.();
+          }),
+        ]);
+        if (timeout) clearTimeout(timeout);
+      }
+    } catch {
+      // Public scanner stats are display enrichment; stale or empty cache is safe.
+    }
+    const output = new Map<string, VenueFundingStat>();
+    for (const symbol of symbols) {
+      const match = /^([A-Z]+)_FUTURE_([A-Z0-9]+)_(USDT|USDC|USD)$/.exec(symbol);
+      if (!match) continue;
+      const venue = match[1] as FundingStatVenue;
+      const cached = this.venues.get(venue);
+      const row = cached?.rows.get(`${match[2]}:${match[3]}`);
+      if (row) output.set(symbol, row);
+    }
+    return output;
+  }
+
   private refresh(): Promise<void> {
     this.refreshInFlight ??= (async () => {
       const query = this.gateway.queryVenueFundingStats;
